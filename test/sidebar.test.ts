@@ -6,7 +6,7 @@ function session(id: string, cwd: string, title: string) {
 	return { id, path: `${id}.jsonl`, cwd, title, created: new Date(0), modified: new Date(0), firstMessage: "private prompt" };
 }
 
-function setup(conflict = false) {
+function setup(conflict: boolean | string = false, focusKey?: string) {
 	const current = session("s1", "/one", "Active");
 	const sessions = [current, session("s2", "/one", "Other"), session("s3", "/two", "Other")];
 	const agents = [
@@ -18,6 +18,7 @@ function setup(conflict = false) {
 	const options = {
 		sessions, agents, current, held: [] as string[], unknown: [] as string[],
 		replacementId: "", idle: true, ui: true, kind: "main", pending: false, draft: "",
+		columns: 110, rows: 14,
 		select: (labels: string[]): string | undefined => labels[0],
 		list: async () => ({ sessions, complete: Promise.resolve(sessions) }),
 	};
@@ -28,14 +29,16 @@ function setup(conflict = false) {
 	let change: ((event: unknown) => void) | undefined;
 	let panel: ExtensionSidebar | undefined;
 	let keyHandler: ((event: unknown) => boolean) | undefined;
+	let pasteHandler: (() => boolean) | undefined;
 	let handler: (args: string, ctx: unknown) => Promise<void>;
 	let width = 0;
 	let timers = 0;
 	const api = {
 		on(name: string, callback: (event: unknown, ctx: unknown) => void) { listeners.set(name, callback); },
 		registerCommand(_: string, command: { handler: typeof handler }) { handler = command.handler; },
-		getShortcutConflict: () => conflict || undefined,
+		getShortcutConflict: (key: string) => conflict === true || conflict === key || undefined,
 		pi: {
+			canonicalKeyId: (id: string) => id.replace("alt+ctrl+", "ctrl+alt+"),
 			MAIN_AGENT_ID: "Main",
 			AgentRegistry: { global: () => ({
 				list: () => agents,
@@ -63,7 +66,10 @@ function setup(conflict = false) {
 		setInterval: () => ++timers,
 		clearTimer: () => --timers,
 		ui: {
-			composer: { addKeyHandler(cb: typeof keyHandler) { keyHandler = cb; return () => { keyHandler = undefined; }; } },
+			composer: {
+				addKeyHandler(cb: typeof keyHandler) { keyHandler = cb; return () => { keyHandler = undefined; }; },
+				addPasteHandler(cb: typeof pasteHandler) { pasteHandler = cb; return () => { pasteHandler = undefined; }; },
+			},
 			getEditorText: () => options.draft,
 			setEditorText: (text: string) => { options.draft = text; },
 			focusAgent: async (id?: string) => { focused.push(id); },
@@ -72,19 +78,31 @@ function setup(conflict = false) {
 			setSidebar(_: string, factory?: (...args: unknown[]) => ExtensionSidebar, config?: { width: number }) {
 				panel?.dispose?.();
 				width = config?.width ?? 0;
-				panel = factory?.({ requestRender() {} }, {
+				panel = factory?.({ requestRender() {}, size: () => options }, {
 					fg: (_: string, s: string) => s, bold: (s: string) => s, bg: (_: string, s: string) => `\x1b[44m${s}\x1b[0m`,
+					inverse: (s: string) => `\x1b[7m${s}\x1b[27m`,
 				});
 			},
 		},
 	};
-	extension(api as unknown as ExtensionAPI);
+	const previous = process.env.OMP_SIDEBAR_FOCUS_KEY;
+	try {
+		if (focusKey === undefined) delete process.env.OMP_SIDEBAR_FOCUS_KEY;
+		else process.env.OMP_SIDEBAR_FOCUS_KEY = focusKey;
+		extension(api as unknown as ExtensionAPI);
+	} finally {
+		if (previous === undefined) delete process.env.OMP_SIDEBAR_FOCUS_KEY;
+		else process.env.OMP_SIDEBAR_FOCUS_KEY = previous;
+	}
 	return {
 		options, switched, focused, notices,
 		emit: (name: string, event = {}) => listeners.get(name)!(event, ctx),
 		change: (index: number) => change!({ type: "status_changed", ref: agents[index] }),
 		command: (args: string) => handler(args, ctx),
 		key: (kind: string) => keyHandler?.({ id: "ctrl+alt+b", kind }),
+		press: (id: string, kind = "press") => keyHandler?.({ id, kind }),
+		paste: () => pasteHandler?.(),
+		resize: (columns: number) => panel!.onResize!(columns),
 		lines: (height = 14) => panel?.render(width, height) ?? [],
 		mouse: (row: number, col = 10, kind: "click" | "up" | "down" = "click") => panel!.onMouse!({ row, col, kind }),
 		resources: () => [!!keyHandler, !!change, timers],
@@ -248,6 +266,190 @@ test("conflicts preserve existing bindings; title escapes and wide glyphs stay i
 	expect(t.lines()[2]).toContain("界");
 	expect(t.lines()[2]).not.toMatch(/\x1b\[31m|\u202e|secret/);
 	for (const line of t.lines()) expect(Bun.stringWidth(line)).toBe(20);
+});
+
+test("divider drags keep folds and drafts, clamp the width and preserve it when shown again", async () => {
+	const t = setup();
+	t.options.columns = 140;
+	t.options.draft = "unfinished";
+	t.emit("session_start");
+	await t.command("refresh");
+	t.lines();
+	t.mouse(3, 5);
+	for (const [requested, width] of [[41, 41], [2, 20], [75, 60]]) {
+		t.resize(requested);
+		const rows = t.lines();
+		expect(Bun.stringWidth(rows[0])).toBe(width);
+		expect(rows.join("\n")).not.toContain("Reader");
+		expect(t.resources()).toEqual([true, true, 1]);
+	}
+	await t.command("hide");
+	await t.command("show");
+	expect(Bun.stringWidth(t.lines()[0])).toBe(60);
+	expect(t.options.draft).toBe("unfinished");
+	expect(t.focused).toEqual([]);
+});
+
+test("focus shows the tree and moves a separate cursor without editing the draft or changing the viewed agent", async () => {
+	const t = setup();
+	t.options.draft = "unfinished";
+	t.emit("session_start");
+	await t.command("hide");
+	expect(t.press("shift+left")).toBe(true);
+	expect(t.lines()[2]).toContain("\x1b[7mActive");
+	expect(t.press("shift+left", "repeat")).toBe(true);
+	expect(t.press("down")).toBe(true);
+	expect(t.lines()[2]).toContain("\x1b[44m");
+	expect(t.lines()[3]).toContain("\x1b[7mWriter");
+	expect(t.focused).toEqual([]);
+	for (const key of ["x", "backspace", "ctrl+c", "tab", "shift+enter"]) expect(t.press(key)).toBe(true);
+	expect(t.paste()).toBe(true);
+	expect(t.press("enter", "repeat")).toBe(true);
+	expect(t.focused).toEqual([]);
+	expect(t.press("enter")).toBe(true);
+	expect(t.focused).toEqual(["Writer"]);
+	expect(t.options.draft).toBe("unfinished");
+	expect(t.press("enter", "repeat")).toBe(true);
+	expect(t.press("x")).toBe(false);
+	expect(t.paste()).toBe(false);
+	t.emit("agent_view_changed", { agentId: "Writer" });
+	t.press("shift+left");
+	expect(t.lines()[3]).toContain("\x1b[7mWriter");
+	t.press("up");
+	t.press("enter");
+	expect(t.focused).toEqual(["Writer", undefined]);
+});
+
+test("arrows fold, expand, walk parents and children, scroll and return on Escape or the focus chord", () => {
+	const t = setup();
+	t.emit("session_start");
+	t.lines(4);
+	t.press("shift+left");
+	t.press("left");
+	expect(t.lines(4)[2]).toContain("▸");
+	t.press("left");
+	expect(t.lines(4)[1]).toContain("\x1b[7mone");
+	t.press("enter");
+	expect(t.lines(4).join("\n")).not.toContain("Active");
+	t.press("right");
+	t.press("right");
+	t.press("right");
+	t.press("down");
+	t.press("down", "repeat");
+	expect(t.lines(4).join("\n")).toContain("\x1b[7mReader");
+	t.press("up");
+	t.press("left");
+	expect(t.lines().join("\n")).not.toContain("Reader");
+	t.press("right");
+	expect(t.lines().join("\n")).toContain("Reader");
+	expect(t.press("escape")).toBe(true);
+	expect(t.press("escape", "repeat")).toBe(true);
+	expect(t.press("left")).toBe(false);
+	expect(t.lines().join("\n")).not.toContain("\x1b[7m");
+	t.press("shift+left");
+	t.press("shift+left");
+	expect(t.press("down")).toBe(false);
+	expect(t.focused).toEqual([]);
+});
+
+test("saved rows keep identity through refresh and Enter only prepares native resume on a clear prompt", async () => {
+	const t = setup();
+	t.options.agents.length = 0;
+	const id = "01a28d39-3124-7132-a4c0-49ff5de12b6d";
+	t.options.sessions[1].id = id;
+	t.emit("session_start");
+	await t.command("refresh");
+	t.lines();
+	t.press("shift+left");
+	t.press("down");
+	t.options.sessions.unshift(session("new", "/one", "Newer"));
+	await t.command("refresh");
+	expect(t.lines()[4]).toContain("\x1b[7mOther");
+	t.options.draft = "keep this";
+	t.press("enter");
+	expect(t.options.draft).toBe("keep this");
+	expect(t.press("x")).toBe(false);
+	t.options.draft = "";
+	t.press("shift+left");
+	t.press("down");
+	t.press("down");
+	t.press("enter");
+	expect(t.options.draft).toBe(`/resume ${id}`);
+	expect(t.press("enter", "repeat")).toBe(true);
+	expect(t.press("enter")).toBe(false);
+	expect(t.switched).toEqual([]);
+});
+
+test("expanding older sessions moves to the first new row; mouse scrolling releases the cursor", async () => {
+	const t = setup();
+	t.options.agents.length = 0;
+	for (let i = 2; i <= 7; i++) t.options.sessions.push(session(`old${i}`, "/one", `Older ${i}`));
+	t.emit("session_start");
+	await t.command("refresh");
+	t.lines(5);
+	t.press("shift+left");
+	for (let i = 0; i < 6; i++) t.press("down");
+	expect(t.lines(5).join("\n")).toContain("\x1b[7m+ 2 more");
+	t.press("enter");
+	expect(t.lines(5).join("\n")).toContain("\x1b[7mOlder 6");
+	t.mouse(1, 1, "up");
+	expect(t.press("down")).toBe(false);
+	expect(t.lines(5).join("\n")).not.toContain("\x1b[7m");
+});
+
+test("an invisible panel never owns keys or paste; hiding, switching and reloading release focus", async () => {
+	const t = setup();
+	t.emit("session_start");
+	t.press("shift+left"); // Inline hosts mount a panel but never render it.
+	expect(t.press("x")).toBe(false);
+	t.lines();
+	t.press("shift+left");
+	t.options.columns = 91;
+	expect(t.paste()).toBe(false);
+	expect(t.press("enter")).toBe(false);
+	t.press("shift+left");
+	t.options.columns = 92;
+	expect(t.press("up")).toBe(false);
+	t.press("shift+left");
+	expect(t.press("up")).toBe(true);
+	t.key("press");
+	expect(t.lines()).toEqual([]);
+	expect(t.press("escape")).toBe(false);
+	t.press("shift+left");
+	t.lines();
+	await t.command("hide");
+	expect(t.press("up")).toBe(false);
+	t.press("shift+left");
+	t.lines();
+	t.emit("session_switch");
+	expect(t.press("x")).toBe(false);
+	t.lines();
+	t.press("shift+left");
+	t.emit("session_start");
+	expect(t.press("down")).toBe(false);
+	t.emit("session_shutdown");
+	expect(t.press("enter")).toBeUndefined();
+	expect(t.paste()).toBeUndefined();
+});
+
+test("custom focus chords, conflicts and disabling focus leave other composer controls alone", () => {
+	const custom = setup("ctrl+alt+b", " Alt+Ctrl+Y ");
+	custom.emit("session_start");
+	custom.lines();
+	expect(custom.press("ctrl+alt+b")).toBe(false);
+	expect(custom.press("shift+left")).toBe(false);
+	expect(custom.press("ctrl+alt+y")).toBe(true);
+	expect(custom.press("down")).toBe(true);
+	expect(custom.press("ctrl+alt+y")).toBe(true);
+	expect(custom.press("down")).toBe(false);
+	for (const t of [setup("shift+left"), setup(false, "off"), setup(false, "shift+a"), setup(false, "alt+ctrl+b")]) {
+		t.emit("session_start");
+		t.lines();
+		expect(t.press("shift+left")).toBe(false);
+		expect(t.press("shift+a")).toBe(false);
+		expect(t.press("ctrl+alt+b")).toBe(true);
+		expect(t.lines()).toEqual([]);
+	}
 });
 
 test("a slow old picker cannot replace the new session after a switch", async () => {

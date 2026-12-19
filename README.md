@@ -35,6 +35,19 @@ The default sidebar takes 32 columns including its divider. omp hides it in inli
 
 ## Using the tree
 
+Press **Shift+Left** in the composer to show and focus the tree. The inverted label is the keyboard cursor; the highlighted row still marks the transcript you're viewing.
+
+![Resized sidebar with the keyboard cursor on LoginTests and an unsent draft](screenshots/keyboard.png)
+
+- **Up / Down** move through visible rows, scrolling as needed. **Left** folds an open branch or moves to its parent. **Right** opens a folded branch or moves to its first child.
+- **Enter** acts like clicking the row. It toggles a project, shows more or fewer sessions, or returns to the composer after choosing an agent or an available session. Selecting a saved session never submits `/resume`; confirm it separately.
+- **Esc** or **Shift+Left** returns to the composer without choosing. While navigating, typing and pasting leave your draft alone. Clicking or scrolling the tree also ends keyboard navigation.
+
+To change the focus key, set `OMP_SIDEBAR_FOCUS_KEY` before starting omp, for example `export OMP_SIDEBAR_FOCUS_KEY=ctrl+alt+y`. A free function key such as `f6` works too; `off` disables keyboard focus. Ordinary typing keys, conflicts with omp or another extension, and the visibility toggle **Ctrl+Alt+B** are not used for focus. The two shortcuts are checked independently.
+
+### Mouse and session controls
+
+- Drag the vertical divider left or right to resize the sidebar from 20 to 60 columns. The transcript keeps at least 60 columns. Hiding and showing the tree preserves its width.
 - Click a project to fold it. Click the arrow beside a session or agent to fold just its children. Scroll over the sidebar to move the list. Each project shows its five most recent saved sessions before **+ more**.
 - Click a local agent's ID to focus its transcript, or click the current session to return to main. Agent IDs distinguish siblings with the same role. Rows show time since last activity and, where space allows, the agent's state. **live** means running; **done** means its result was accepted. The sidebar never displays raw activity text.
 - **●** marks an agent that stopped running outside the focused view. Viewing it clears the mark. **○** means parked; **!** means aborted.

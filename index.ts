@@ -1,7 +1,7 @@
 import { basename } from "node:path";
 import type {
 	AgentRef, ExtensionAPI, ExtensionCommandContext, ExtensionContext, ExtensionSidebar,
-	ExtensionTheme, ExtensionUiHost, SessionInfo,
+	ExtensionTheme, ExtensionUiHost, KeyId, SessionInfo,
 } from "@oh-my-pi/pi-coding-agent";
 
 const key = "omp-sidebar";
@@ -17,9 +17,13 @@ interface SidebarModel {
 	reset(): void;
 	activity(): void;
 	show(id?: string): void;
+	focusTree(width: number): void;
+	capturing(width: number): boolean;
+	navigate(id: string): void;
 	dispose(): void;
 }
 type Row = {
+	id: string;
 	label: string;
 	depth: number;
 	tail?: string;
@@ -27,7 +31,7 @@ type Row = {
 	marker?: string;
 	tone?: string;
 	selected?: boolean;
-	fold?: string;
+	fold?: boolean;
 	activate?(): void;
 };
 
@@ -63,7 +67,22 @@ function fit(text: string, cells: number): string {
 	return text + " ".repeat(cells - width);
 }
 
-function sidebar(pi: ExtensionAPI, ctx: ExtensionContext, hasShortcut: boolean): SidebarModel {
+function focusShortcut(pi: ExtensionAPI, configured: string): KeyId | undefined {
+	if (!configured || configured === "off") return;
+	const id = pi.pi.canonicalKeyId(configured);
+	if (id === shortcut) return;
+	// Never take an ordinary typing key, even if the editor has no explicit binding for it.
+	const base = id.replace(/^(?:(?:ctrl|alt|shift|super)\+)+/, "");
+	if (/^(?:[a-z0-9]|space)$/.test(base)) {
+		if (!/(?:ctrl|alt|super)\+/.test(id)) return;
+	} else if (!/^(?:f(?:[1-9]|1[0-2])|left|right|up|down|home|end|pageUp|pageDown|tab|insert|delete|backspace|escape|enter)$/.test(base)) return;
+	if (!pi.getShortcutConflict(id as KeyId)) return id as KeyId;
+}
+
+function sidebar(
+	pi: ExtensionAPI, ctx: ExtensionContext, hasShortcut: boolean, focusKey: KeyId | undefined,
+	onResize: (width: number) => void,
+): SidebarModel {
 	const { AgentRegistry, MAIN_AGENT_ID, SessionManager, probeSessionLeases, readSessionHeaderId } = pi.pi;
 	const registry = AgentRegistry.global();
 	const manager = ctx.sessionManager;
@@ -82,10 +101,42 @@ function sidebar(pi: ExtensionAPI, ctx: ExtensionContext, hasShortcut: boolean):
 	let activity: number;
 	let failure = false;
 	let revision = 0;
+	let painted = false;
+	let cursor: string | undefined;
+	let rowCache: Row[] | undefined;
 
-	function redraw() {
+	function repaint() {
 		revision++;
 		host?.requestRender();
+	}
+
+	function redraw() {
+		rowCache = undefined;
+		repaint();
+	}
+
+	function blur() {
+		if (!cursor) return;
+		cursor = undefined;
+		repaint();
+	}
+
+	function fits(width: number) {
+		const size = host?.size();
+		return size && size.columns >= width + 60 && size.rows >= 3;
+	}
+
+	function unfold(id: string) {
+		folded.delete(`p:${manager.getCwd()}`);
+		if (id !== MAIN_AGENT_ID) folded.delete(`a:${MAIN_AGENT_ID}`);
+		for (let parent = registry.get(id)?.parentId; parent; parent = registry.get(parent)?.parentId) {
+			folded.delete(`a:${parent}`);
+		}
+	}
+
+	function toggleFold(id: string) {
+		if (!folded.delete(id)) folded.add(id);
+		redraw();
 	}
 
 	function history(rows: SessionInfo[]) {
@@ -186,6 +237,7 @@ function sidebar(pi: ExtensionAPI, ctx: ExtensionContext, hasShortcut: boolean):
 	}
 
 	function focus(id: string) {
+		cursor = undefined;
 		picked = undefined;
 		redraw();
 		if (!ctx.ui.focusAgent) return ctx.ui.notify("Agent focus requires sidebar support in omp.", "warning");
@@ -194,7 +246,9 @@ function sidebar(pi: ExtensionAPI, ctx: ExtensionContext, hasShortcut: boolean):
 		});
 	}
 
-	function tree(now: number): Row[] {
+	function tree(): Row[] {
+		if (rowCache) return rowCache;
+		const now = Date.now();
 		const rows: Row[] = [];
 		const children = new Map<string, AgentRef[]>();
 		const root = manager.getSessionId();
@@ -207,47 +261,86 @@ function sidebar(pi: ExtensionAPI, ctx: ExtensionContext, hasShortcut: boolean):
 		function agent(id: string, depth: number, ref?: AgentRef) {
 			const status = ref?.status ?? (ctx.isIdle() ? "idle" : "running");
 			const selected = focused === id;
-			const fold = children.has(id) ? `a:${id}` : undefined;
+			const fold = children.has(id);
 			const marker = unread.has(id) ? "●" : status === "running" ? "◉" :
 				status === "aborted" ? "!" : selected ? "›" : status === "parked" ? "○" : "·";
 			const tone = status === "aborted" ? "error" : status === "running" ? "success" :
 				selected || unread.has(id) ? "accent" : "dim";
 			rows.push({
-				depth, selected, fold, marker, tone,
+				id: `a:${id}`, depth, selected, fold, marker, tone,
 				// displayName can be the same role ("task") for every sibling. Activity text can include input.
 				label: ref ? clean(id) : clean(manager.getSessionName()) || "Current session",
 				status: status === "running" ? "live" : ref?.lifecycle?.acceptedAt ? "done" : ref?.status,
 				tail: age(ref?.lastActivity ?? activity, now),
 				activate: () => focus(id),
 			});
-			if (fold && !folded.has(fold)) for (const child of children.get(id)!) agent(child.id, depth + 1, child);
+			if (fold && !folded.has(`a:${id}`)) for (const child of children.get(id)!) agent(child.id, depth + 1, child);
 		}
 		for (const [cwd, entries] of projects) {
 			const current = manager.getCwd() === cwd;
 			const fold = `p:${cwd}`;
-			rows.push({ depth: 0, label: project(cwd), fold, tail: String(entries.length + Number(current)) });
+			rows.push({ id: fold, depth: 0, label: project(cwd), fold: true, tail: String(entries.length + Number(current)) });
 			if (folded.has(fold)) continue;
 			if (current) agent(MAIN_AGENT_ID, 1);
 			const count = expanded.has(cwd) ? entries.length : Math.min(entries.length, previewCount);
 			for (let i = 0; i < count; i++) {
 				const entry = entries[i];
 				const locked = unavailable.has(entry.id);
-				rows.push({ depth: 1, label: entry.title, tail: locked ? "busy" : age(entry.time, now),
+				rows.push({ id: `s:${entry.id}`, depth: 1, label: entry.title, tail: locked ? "busy" : age(entry.time, now),
 					marker: picked?.id === entry.id ? "→" : "", tone: "accent",
 					activate() {
 						if (locked) return ctx.ui.notify("Already open or unavailable. Use /sidebar refresh to check again.", "info");
+						cursor = undefined;
 						picked = entry;
 						if (!prepareResume(entry, ctx)) ctx.ui.notify("Run /sidebar open to resume the selected session.", "info");
 						redraw();
 					},
 				});
 			}
-			if (entries.length > previewCount) rows.push({ depth: 1,
+			if (entries.length > previewCount) rows.push({ id: `m:${cwd}`, depth: 1,
 				label: expanded.has(cwd) ? "Show less" : `+ ${entries.length - previewCount} more`,
-				activate() { if (!expanded.delete(cwd)) expanded.add(cwd); redraw(); },
+				activate() {
+					if (!expanded.delete(cwd)) {
+						expanded.add(cwd);
+						if (cursor) cursor = `s:${entries[previewCount].id}`;
+					}
+					redraw();
+				},
 			});
 		}
+		rowCache = rows;
 		return rows;
+	}
+
+	function navigate(id: string) {
+		if (id === "escape" || id === focusKey) return blur();
+		const rows = tree();
+		const index = rows.findIndex(row => row.id === cursor);
+		const row = rows[index];
+		if (!row) return blur();
+		let next = index;
+		switch (id) {
+			case "up": next--; break;
+			case "down": next++; break;
+			case "enter":
+				if (row.activate) row.activate();
+				else if (row.fold) toggleFold(row.id);
+				return;
+			case "left":
+				if (row.fold && !folded.has(row.id)) return toggleFold(row.id);
+				while (next > 0 && rows[next].depth >= row.depth) next--;
+				if (rows[next].depth >= row.depth) return;
+				break;
+			case "right":
+				if (row.fold && folded.has(row.id)) return toggleFold(row.id);
+				if (rows[next + 1]?.depth > row.depth) next++;
+				break;
+			default: return;
+		}
+		if (next !== index && rows[next]) {
+			cursor = rows[next].id;
+			repaint();
+		}
 	}
 
 	function view(ui: ExtensionUiHost, theme: ExtensionTheme): ExtensionSidebar {
@@ -257,22 +350,34 @@ function sidebar(pi: ExtensionAPI, ctx: ExtensionContext, hasShortcut: boolean):
 		let maxOffset = 0;
 		let cached: { revision: number; width: number; title?: string; lines: string[] } | undefined;
 		return {
+			onResize,
 			dispose() {
 				ctx.clearTimer(timer);
-				if (host === ui) host = undefined;
+				if (host === ui) {
+					host = undefined;
+					painted = false;
+					cursor = undefined;
+				}
 			},
 			render(width, height) {
+				painted = height >= 3;
+				if (!painted && cursor) {
+					cursor = undefined;
+					cached = undefined;
+				}
 				if (height < 1) return [];
 				// Host repaints can be much more frequent than changes to this column.
 				const title = manager.getSessionName();
 				if (cached?.revision === revision && cached.width === width && cached.lines.length === height && cached.title === title) {
 					return cached.lines;
 				}
-				const rows = tree(Date.now());
+				if (cached?.title !== title) rowCache = undefined;
+				const rows = tree();
 				const body = Math.max(0, height - 2);
 				maxOffset = Math.max(0, rows.length - body);
-				if (reveal) {
-					const i = rows.findIndex(r => r.selected);
+				if (cursor || reveal) {
+					const i = cursor ? rows.findIndex(r => r.id === cursor) : rows.findIndex(r => r.selected);
+					if (i < 0) cursor = undefined;
 					if (i >= 0 && (i < offset || i >= offset + body)) offset = Math.max(0, i - Math.floor(body / 2));
 					reveal = false;
 				}
@@ -289,33 +394,36 @@ function sidebar(pi: ExtensionAPI, ctx: ExtensionContext, hasShortcut: boolean):
 					const row = rows[offset + i];
 					if (!row) { lines.push(blank); continue; }
 					const indent = Math.min(row.depth * 2, content - 14) + 1;
-					const disclosure = row.fold ? folded.has(row.fold) ? "▸" : "▾" : "";
+					const disclosure = row.fold ? folded.has(row.id) ? "▸" : "▾" : "";
 					const icon = (disclosure + (row.marker ?? "")) || " ";
 					const space = content - indent - icon.length - 1;
 					let tail = row.tail ? ` ${row.tail} ` : " ";
 					if (row.status && space - tail.length - row.status.length >= 9) tail = ` ${row.status}${tail}`;
 					const label = fit(row.label, space - tail.length);
-					const text = !row.depth ? theme.bold(label) : row.selected ? theme.bold(theme.fg("accent", label)) : label;
+					const text = cursor === row.id ? theme.inverse(label) : !row.depth ? theme.bold(label) :
+						row.selected ? theme.bold(theme.fg("accent", label)) : label;
 					const line = " ".repeat(indent) + theme.fg(row.tone ?? "muted", icon) + " " + text + theme.fg("dim", tail);
 					lines.push((row.selected ? theme.bg("selectedBg", line) : line) + edge);
 					hits[i + 1] = col => {
 						if (col >= content) return;
-						if (row.fold && (!row.depth || col === indent)) {
-							if (!folded.delete(row.fold)) folded.add(row.fold);
-							redraw();
-						} else row.activate?.();
+						if (row.fold && (!row.depth || col === indent)) toggleFold(row.id);
+						else row.activate?.();
 					};
 				}
-				const footer = failure ? " /sidebar refresh" : picked ? " → /sidebar open" : " /sidebar open";
 				const position = maxOffset ? `${offset + 1}/${rows.length} ` : "";
-				lines.push(theme.fg(picked || failure ? "accent" : "dim", fit(footer, content - position.length) + position) + edge);
+				const room = content - position.length;
+				let footer = failure ? " /sidebar refresh" : picked ? " → /sidebar open" : " /sidebar open";
+				if (cursor) footer = room >= 18 ? " Esc back · ↑↓ ↵" : " Esc back";
+				else if (focusKey && footer.length + focusKey.length + 3 <= room) footer += ` · ${focusKey}`;
+				lines.push(theme.fg(cursor || picked || failure ? "accent" : "dim", fit(footer, room) + position) + edge);
 				cached = { revision, width, title, lines };
 				return lines;
 			},
 			onMouse({ kind, row, col }) {
+				blur();
 				if (kind === "click") return hits[row]?.(col);
 				offset = Math.max(0, Math.min(maxOffset, offset + (kind === "up" ? -3 : 3)));
-				redraw();
+				repaint();
 			},
 		};
 	}
@@ -327,8 +435,24 @@ function sidebar(pi: ExtensionAPI, ctx: ExtensionContext, hasShortcut: boolean):
 		redraw();
 	});
 	return {
-		view, open, refresh,
+		view, open, refresh, navigate,
+		focusTree(width) {
+			if (!fits(width)) return;
+			unfold(focused);
+			cursor = `a:${focused}`;
+			redraw();
+		},
+		capturing(width) {
+			if (!cursor) return false;
+			// Inline and too-narrow terminals don't render the mounted view at all.
+			if (painted && fits(width)) return true;
+			blur();
+			return false;
+		},
 		reset() {
+			cursor = undefined;
+			rowCache = undefined;
+			reveal = false;
 			++refreshId;
 			focused = MAIN_AGENT_ID;
 			picked = undefined;
@@ -343,11 +467,7 @@ function sidebar(pi: ExtensionAPI, ctx: ExtensionContext, hasShortcut: boolean):
 		show(id: string = MAIN_AGENT_ID) {
 			focused = id;
 			unread.delete(id);
-			folded.delete(`p:${manager.getCwd()}`);
-			if (id !== MAIN_AGENT_ID) folded.delete(`a:${MAIN_AGENT_ID}`);
-			for (let parent = registry.get(id)?.parentId; parent; parent = registry.get(parent)?.parentId) {
-				folded.delete(`a:${parent}`);
-			}
+			unfold(id);
 			reveal = true;
 			redraw();
 		},
@@ -356,8 +476,10 @@ function sidebar(pi: ExtensionAPI, ctx: ExtensionContext, hasShortcut: boolean):
 }
 
 export default function extension(pi: ExtensionAPI) {
+	const configured = process.env.OMP_SIDEBAR_FOCUS_KEY?.trim().toLowerCase() ?? "shift+left";
 	let model: SidebarModel | undefined;
 	let removeKey: (() => void) | undefined;
+	let removePaste: (() => void) | undefined;
 	let visible = true;
 	let width = 32;
 
@@ -377,20 +499,50 @@ export default function extension(pi: ExtensionAPI) {
 	function dispose() {
 		removeKey?.();
 		removeKey = undefined;
+		removePaste?.();
+		removePaste = undefined;
 		model?.dispose();
 		model = undefined;
 	}
 	pi.on("session_start", (event, ctx) => {
 		if (!ctx.hasUI || ctx.agent.kind !== "main" || !ctx.ui.setSidebar) return;
 		dispose();
-		if (ctx.ui.composer && !pi.getShortcutConflict(shortcut)) {
-			removeKey = ctx.ui.composer.addKeyHandler(event => {
-				if (event.id !== shortcut) return false;
-				if (event.kind === "press") toggle(ctx);
+		const composer = ctx.ui.composer;
+		const canToggle = !!composer && !pi.getShortcutConflict(shortcut);
+		const focusKey = composer && focusShortcut(pi, configured);
+		const panel = sidebar(pi, ctx, canToggle, focusKey, requested => {
+			const next = Math.max(20, Math.min(60, requested));
+			if (next === width) return;
+			width = next;
+			mount(ctx, false);
+		});
+		model = panel;
+		if (composer && (canToggle || focusKey)) {
+			let exitKey: string | undefined;
+			removeKey = composer.addKeyHandler(({ id, kind }) => {
+				if (kind === "press") exitKey = undefined;
+				else if (id === exitKey) return true;
+				if (canToggle && id === shortcut) {
+					if (kind === "press") toggle(ctx);
+					return true;
+				}
+				if (!panel.capturing(width)) {
+					if (id !== focusKey) return false;
+					if (kind === "press") {
+						if (!visible) toggle(ctx);
+						panel.focusTree(width);
+					}
+					return true;
+				}
+				if (kind === "press" || (kind === "repeat" && (id === "up" || id === "down"))) {
+					panel.navigate(id);
+					// A held Enter must not also submit a prepared /resume or the user's draft.
+					if (!panel.capturing(width)) exitKey = id;
+				}
 				return true;
-			});
+			}, { capture: true });
+			if (focusKey) removePaste = composer.addPasteHandler?.(() => panel.capturing(width), { capture: true });
 		}
-		model = sidebar(pi, ctx, !!removeKey);
 		reset(event, ctx);
 	});
 	pi.on("session_switch", reset);
