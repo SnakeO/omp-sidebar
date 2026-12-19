@@ -1,0 +1,11 @@
+{
+  "name": "omp-sidebar",
+  "version": "0.1.0",
+  "description": "A fullscreen project, session and live agent sidebar for omp",
+  "repository": "github:SnakeO/omp-sidebar",
+  "type": "module",
+  "main": "./index.ts",
+  "files": ["index.ts"],
+  "omp": { "extensions": ["./index.ts"] },
+  "scripts": { "test": "bun test test/sidebar.test.ts" }
+}
