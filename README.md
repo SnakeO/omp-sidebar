@@ -47,7 +47,7 @@ To change the focus key, set `OMP_SIDEBAR_FOCUS_KEY` before starting omp, for ex
 
 ### Mouse and session controls
 
-- Drag the vertical divider left or right to resize the sidebar from 20 to 60 columns. The transcript keeps at least 60 columns. Hiding and showing the tree preserves its width.
+- Hover over the divider to reveal the resize grip. If the terminal doesn't report hover, the grip stays in the middle. Drag anywhere on the divider to resize the sidebar from 20 to 60 columns. The transcript keeps at least 60 columns. Hiding and showing the tree preserves its width.
 - Click a project to fold it. Click the arrow beside a session or agent to fold just its children. Scroll over the sidebar to move the list. Each project shows its five most recent saved sessions before **+ more**.
 - Click a local agent's ID to focus its transcript, or click the current session to return to main. Agent IDs distinguish siblings with the same role. Rows show time since last activity and, where space allows, the agent's state. **live** means running; **done** means its result was accepted. The sidebar never displays raw activity text.
 - **●** marks an agent that stopped running outside the focused view. Viewing it clears the mark. **○** means parked; **!** means aborted.

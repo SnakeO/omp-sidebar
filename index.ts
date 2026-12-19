@@ -26,6 +26,9 @@ type Row = {
 	id: string;
 	label: string;
 	depth: number;
+	branch?: string;
+	gap?: boolean;
+	saved?: boolean;
 	tail?: string;
 	status?: string;
 	marker?: string;
@@ -39,6 +42,22 @@ type Row = {
 function clean(text: string | undefined): string {
 	return Bun.stripANSI(text ?? "").split(/[\r\n\u2028\u2029]/, 1)[0]
 		.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "").trim();
+}
+
+function fitSession(title: string, cells: number): string {
+	if (cells < 4 || !/^\p{Extended_Pictographic}/u.test(title)) return fit(title, cells);
+	const icon = graphemes.segment(title).containing(0)!.segment;
+	const rest = title.slice(icon.length).trimStart();
+	if (!rest) return fit(title, cells);
+
+	// iTerm draws VS16 over two cells but advances only one on its alternate screen.
+	// A combining grapheme joiner keeps omp from counting the base + VS16 as wide.
+	// Reserve three cells (picture and gap) either way. Never change the stored title.
+	const iterm = process.env.TERM_PROGRAM === "iTerm.app" || process.env.LC_TERMINAL === "iTerm2";
+	if (iterm && /^.\ufe0f$/u.test(icon) && Bun.stringWidth(icon.slice(0, -1)) === 1) {
+		return icon.slice(0, -1) + "\u034f\ufe0f  " + fit(rest, cells - 3);
+	}
+	return icon + " " + fit(rest, cells - Bun.stringWidth(icon) - 1);
 }
 
 function project(cwd: string): string {
@@ -258,7 +277,7 @@ function sidebar(
 			if (!children.has(parent)) children.set(parent, []);
 			children.get(parent)!.push(ref);
 		}
-		function agent(id: string, depth: number, ref?: AgentRef) {
+		function agent(id: string, depth: number, ref?: AgentRef, guides = "", last = true) {
 			const status = ref?.status ?? (ctx.isIdle() ? "idle" : "running");
 			const selected = focused === id;
 			const fold = children.has(id);
@@ -268,18 +287,23 @@ function sidebar(
 				selected || unread.has(id) ? "accent" : "dim";
 			rows.push({
 				id: `a:${id}`, depth, selected, fold, marker, tone,
+				branch: ref ? guides + (last ? "└─" : "├─") : undefined,
 				// displayName can be the same role ("task") for every sibling. Activity text can include input.
 				label: ref ? clean(id) : clean(manager.getSessionName()) || "Current session",
 				status: status === "running" ? "live" : ref?.lifecycle?.acceptedAt ? "done" : ref?.status,
 				tail: age(ref?.lastActivity ?? activity, now),
 				activate: () => focus(id),
 			});
-			if (fold && !folded.has(`a:${id}`)) for (const child of children.get(id)!) agent(child.id, depth + 1, child);
+			if (!fold || folded.has(`a:${id}`)) return;
+			const group = children.get(id)!;
+			const next = ref ? guides + (last ? "  " : "│ ") : "";
+			for (const [i, child] of group.entries()) agent(child.id, depth + 1, child, next, i === group.length - 1);
 		}
 		for (const [cwd, entries] of projects) {
 			const current = manager.getCwd() === cwd;
 			const fold = `p:${cwd}`;
-			rows.push({ id: fold, depth: 0, label: project(cwd), fold: true, tail: String(entries.length + Number(current)) });
+			rows.push({ id: fold, depth: 0, label: project(cwd), gap: rows.length > 0, fold: true,
+				tail: String(entries.length + Number(current)) });
 			if (folded.has(fold)) continue;
 			if (current) agent(MAIN_AGENT_ID, 1);
 			const count = expanded.has(cwd) ? entries.length : Math.min(entries.length, previewCount);
@@ -287,6 +311,7 @@ function sidebar(
 				const entry = entries[i];
 				const locked = unavailable.has(entry.id);
 				rows.push({ id: `s:${entry.id}`, depth: 1, label: entry.title, tail: locked ? "busy" : age(entry.time, now),
+					saved: true, gap: current && i === 0,
 					marker: picked?.id === entry.id ? "→" : "", tone: "accent",
 					activate() {
 						if (locked) return ctx.ui.notify("Already open or unavailable. Use /sidebar refresh to check again.", "info");
@@ -374,42 +399,61 @@ function sidebar(
 				if (cached?.title !== title) rowCache = undefined;
 				const rows = tree();
 				const body = Math.max(0, height - 2);
-				maxOffset = Math.max(0, rows.length - body);
+				// Offsets and keyboard focus count real rows only. Never scroll to a spacer.
+				const spaced = body >= 8;
+				function pageStart(end: number) {
+					let start = end;
+					let remaining = body - 1;
+					while (start > 0) {
+						remaining -= spaced && rows[start].gap ? 2 : 1;
+						if (remaining < 0) break;
+						start--;
+					}
+					return start;
+				}
+				maxOffset = pageStart(rows.length - 1);
 				if (cursor || reveal) {
 					const i = cursor ? rows.findIndex(r => r.id === cursor) : rows.findIndex(r => r.selected);
 					if (i < 0) cursor = undefined;
-					if (i >= 0 && (i < offset || i >= offset + body)) offset = Math.max(0, i - Math.floor(body / 2));
+					else if (i < offset) offset = i;
+					else offset = Math.max(offset, pageStart(i));
 					reveal = false;
 				}
 				offset = Math.min(offset, maxOffset);
 				const lines: string[] = [];
 				hits = [];
-				const edge = theme.fg("borderMuted", "│");
+				const edge = theme.fg("muted", "│");
 				const content = width - 1;
 				const hint = hasShortcut && content >= 21 ? "Ctrl+Alt+B " : "";
 				lines.push(theme.bold(theme.fg("accent", fit(" Projects", content - hint.length))) + theme.fg("dim", hint) + edge);
 				if (height === 1) return lines;
 				const blank = " ".repeat(content) + edge;
-				for (let i = 0; i < body; i++) {
-					const row = rows[offset + i];
-					if (!row) { lines.push(blank); continue; }
+				for (let i = offset; i < rows.length && lines.length <= body; i++) {
+					const row = rows[i];
+					if (spaced && row.gap && i !== offset) {
+						lines.push(blank);
+						if (lines.length > body) break;
+					}
 					const indent = Math.min(row.depth * 2, content - 14) + 1;
+					const prefix = row.branch ? "   " + theme.fg("muted", row.branch.slice(3 - indent)) : " ".repeat(indent);
 					const disclosure = row.fold ? folded.has(row.id) ? "▸" : "▾" : "";
 					const icon = (disclosure + (row.marker ?? "")) || " ";
 					const space = content - indent - icon.length - 1;
 					let tail = row.tail ? ` ${row.tail} ` : " ";
+					if (!row.depth && space >= 18) tail = ` ${row.tail} chat${row.tail === "1" ? "" : "s"} `;
 					if (row.status && space - tail.length - row.status.length >= 9) tail = ` ${row.status}${tail}`;
-					const label = fit(row.label, space - tail.length);
+					const label = (row.depth === 1 ? fitSession : fit)(row.label, space - tail.length);
 					const text = cursor === row.id ? theme.inverse(label) : !row.depth ? theme.bold(label) :
-						row.selected ? theme.bold(theme.fg("accent", label)) : label;
-					const line = " ".repeat(indent) + theme.fg(row.tone ?? "muted", icon) + " " + text + theme.fg("dim", tail);
-					lines.push((row.selected ? theme.bg("selectedBg", line) : line) + edge);
-					hits[i + 1] = col => {
+						row.selected ? theme.bold(theme.fg("accent", label)) : row.saved ? theme.fg("muted", label) : label;
+					const line = prefix + theme.fg(row.tone ?? "muted", icon) + " " + text + theme.fg("dim", tail);
+					hits[lines.length] = col => {
 						if (col >= content) return;
 						if (row.fold && (!row.depth || col === indent)) toggleFold(row.id);
 						else row.activate?.();
 					};
+					lines.push((row.selected ? theme.bg("selectedBg", line) : line) + edge);
 				}
+				while (lines.length <= body) lines.push(blank);
 				const position = maxOffset ? `${offset + 1}/${rows.length} ` : "";
 				const room = content - position.length;
 				let footer = failure ? " /sidebar refresh" : picked ? " → /sidebar open" : " /sidebar open";

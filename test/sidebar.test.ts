@@ -149,6 +149,76 @@ test("sibling tasks show unique registry IDs and safe activity, not the shared r
 	expect(t.focused).toEqual(["LoginTests", "Expiry"]);
 });
 
+test("nested branches stop at the last sibling and fold without disconnecting the next agent", async () => {
+	const t = setup();
+	t.options.agents.push({ ...t.options.agents[0], id: "Reviewer" });
+	t.emit("session_start");
+	await t.command("refresh");
+	const rows = t.lines();
+	expect(rows[3]).toContain("├─▾");
+	expect(rows[4]).toContain("│ └─");
+	expect(rows[5]).toMatch(/└─.*Reviewer/);
+	t.mouse(3, 5);
+	expect(t.lines()[4]).toMatch(/└─.*Reviewer/);
+	t.mouse(4);
+	expect(t.focused).toEqual(["Reviewer"]);
+});
+
+test("icon gaps survive narrow emoji bases, missing spaces, joined sequences and resizing", async () => {
+	const t = setup();
+	t.options.current.title = "\u2195\ufe0f ROW: Plan";
+	t.options.sessions[1].title = "\u{1f5bc}\ufe0fMCP: Gallery";
+	t.options.sessions[2].title = "\u{1f469}\u200d\u{1f4bb}   MODEL: Code";
+	for (const entry of t.options.sessions) entry.modified = new Date();
+	t.emit("session_start");
+	await t.command("refresh");
+	const { TERM_PROGRAM, LC_TERMINAL } = process.env;
+	try {
+		delete process.env.LC_TERMINAL;
+		for (const terminal of ["iTerm.app", "kitty"]) {
+			process.env.TERM_PROGRAM = terminal;
+			for (const width of [20, 32, 60]) {
+				t.resize(width);
+				const rows = t.lines();
+				// Measure the cells after the base as the terminal advances them.
+				const display = (s: string) => terminal === "iTerm.app" ? s.replace(/\u034f?\ufe0f/g, "") : s;
+				expect(display(rows[2])).toContain(terminal === "iTerm.app" ? "\u2195  ROW" : "\u2195\ufe0f ROW");
+				expect(display(rows[6])).toContain(terminal === "iTerm.app" ? "\u{1f5bc}  MCP" : "\u{1f5bc}\ufe0f MCP");
+				expect(rows[9]).toContain("\u{1f469}\u200d\u{1f4bb} MODEL");
+				for (const row of rows) expect(Bun.stringWidth(display(row))).toBe(width);
+			}
+		}
+	} finally {
+		if (TERM_PROGRAM === undefined) delete process.env.TERM_PROGRAM;
+		else process.env.TERM_PROGRAM = TERM_PROGRAM;
+		if (LC_TERMINAL !== undefined) process.env.LC_TERMINAL = LC_TERMINAL;
+	}
+});
+
+test("project and saved-chat gaps have no hit targets and focus skips them when scrolling", async () => {
+	const t = setup();
+	t.options.agents[1].status = "idle";
+	t.options.sessions.push(session("s4", "/three", "Last chat"));
+	t.emit("session_start");
+	await t.command("refresh");
+	const rows = t.lines(10);
+	expect(rows[1]).toContain("2 chats");
+	for (const index of [5, 7]) {
+		expect(rows[index].trim()).toBe("│");
+		t.mouse(index);
+	}
+	expect(t.notices).toEqual([]);
+	expect(t.focused).toEqual([]);
+	t.press("shift+left");
+	for (const name of ["Writer", "Reader", "Other", "two", "Other", "three", "Last chat"]) {
+		t.press("down");
+		expect(t.lines(10).join("\n")).toContain("\x1b[7m" + name);
+	}
+	t.mouse(t.lines(10).findIndex(line => line.includes("Last chat")));
+	expect(t.notices.at(-1)).toContain("/sidebar open");
+	expect(t.lines(9).join("\n")).not.toMatch(/^\s+│$/m);
+});
+
 test("a saved click prepares native resume, never overwriting drafts or auto-submitting", async () => {
 	const t = setup();
 	t.options.agents.length = 0;
@@ -158,10 +228,10 @@ test("a saved click prepares native resume, never overwriting drafts or auto-sub
 	await t.command("refresh");
 	t.lines();
 	t.options.draft = "unfinished";
-	t.mouse(3);
+	t.mouse(4);
 	expect(t.options.draft).toBe("unfinished");
 	t.options.draft = "";
-	t.mouse(3);
+	t.mouse(4);
 	expect(t.options.draft).toBe(`/resume ${id}`);
 	expect(t.switched).toEqual([]);
 });
@@ -197,8 +267,8 @@ test("a clicked session that becomes busy cannot silently turn into a different 
 	t.options.agents.length = 0;
 	t.emit("session_start");
 	await t.command("refresh");
-	expect(t.lines()[3]).toContain("Other");
-	t.mouse(3);
+	expect(t.lines()[4]).toContain("Other");
+	t.mouse(4);
 	t.options.held.push("s2");
 	await t.command("open");
 	expect(t.switched).toEqual([]);
@@ -364,7 +434,7 @@ test("saved rows keep identity through refresh and Enter only prepares native re
 	t.press("down");
 	t.options.sessions.unshift(session("new", "/one", "Newer"));
 	await t.command("refresh");
-	expect(t.lines()[4]).toContain("\x1b[7mOther");
+	expect(t.lines()[5]).toContain("\x1b[7mOther");
 	t.options.draft = "keep this";
 	t.press("enter");
 	expect(t.options.draft).toBe("keep this");
