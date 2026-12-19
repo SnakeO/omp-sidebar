@@ -541,7 +541,7 @@ export default function extension(pi: ExtensionAPI) {
 				}
 				return true;
 			}, { capture: true });
-			if (focusKey) removePaste = composer.addPasteHandler?.(() => panel.capturing(width), { capture: true });
+			if (focusKey) removePaste = composer.addPasteHandler(() => panel.capturing(width), { capture: true });
 		}
 		reset(event, ctx);
 	});
