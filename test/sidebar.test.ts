@@ -18,7 +18,7 @@ function setup(conflict: boolean | string = false, focusKey?: string) {
 	const options = {
 		sessions, agents, current, held: [] as string[], unknown: [] as string[],
 		replacementId: "", idle: true, ui: true, kind: "main", pending: false, draft: "",
-		columns: 110, rows: 14,
+		columns: 110, rows: 14, dual: false, childSession: "",
 		select: (labels: string[]): string | undefined => labels[0],
 		list: async () => ({ sessions, complete: Promise.resolve(sessions) }),
 	};
@@ -28,12 +28,19 @@ function setup(conflict: boolean | string = false, focusKey?: string) {
 	const listeners = new Map<string, (event: unknown, ctx: unknown) => void>();
 	let change: ((event: unknown) => void) | undefined;
 	let panel: ExtensionSidebar | undefined;
+	let right: ExtensionSidebar | undefined;
+	let rightWidth = 0;
+	let tool!: { name: string; execute: (...args: unknown[]) => Promise<{ content: { text: string }[] }> };
+	let mounted = Promise.withResolvers<void>();
+	const schema = (o: unknown) => o;
 	let keyHandler: ((event: unknown) => boolean) | undefined;
 	let pasteHandler: (() => boolean) | undefined;
 	let handler: (args: string, ctx: unknown) => Promise<void>;
 	let width = 0;
 	let timers = 0;
 	const api = {
+		typebox: { Type: { Object: schema, String: schema, Literal: schema, Integer: schema, Optional: schema } },
+		registerTool(def: typeof tool) { tool = def; },
 		on(name: string, callback: (event: unknown, ctx: unknown) => void) { listeners.set(name, callback); },
 		registerCommand(_: string, command: { handler: typeof handler }) { handler = command.handler; },
 		getShortcutConflict: (key: string) => conflict === true || conflict === key || undefined,
@@ -42,7 +49,9 @@ function setup(conflict: boolean | string = false, focusKey?: string) {
 			MAIN_AGENT_ID: "Main",
 			AgentRegistry: { global: () => ({
 				list: () => agents,
-				get: (id: string) => agents.find(a => a.id === id),
+				get: (id: string) => id === "Writer" && options.childSession
+					? { ...agents[0], session: { sessionManager: { getSessionId: () => options.childSession } } }
+					: agents.find(a => a.id === id),
 				onChange(cb: typeof change) { change = cb; return () => { change = undefined; }; },
 			}) },
 			SessionManager: { listAllForPicker: () => options.list() },
@@ -54,7 +63,7 @@ function setup(conflict: boolean | string = false, focusKey?: string) {
 	};
 	const ctx = {
 		get hasUI() { return options.ui; },
-		get agent() { return { kind: options.kind }; },
+		get agent() { return { kind: options.kind, id: options.kind === "main" ? "Main" : "Writer" }; },
 		sessionManager: {
 			getCwd: () => options.current.cwd, getSessionName: () => options.current.title,
 			getSessionFile: () => options.current.path, getSessionId: () => options.current.id,
@@ -75,7 +84,19 @@ function setup(conflict: boolean | string = false, focusKey?: string) {
 			focusAgent: async (id?: string) => { focused.push(id); },
 			notify(message: string) { notices.push(message); },
 			select: async (_: string, labels: string[]) => options.select(labels),
-			setSidebar(_: string, factory?: (...args: unknown[]) => ExtensionSidebar, config?: { width: number }) {
+			get supportsRightSidebar() { return options.dual; },
+			setSidebar(_: string, factory?: (...args: unknown[]) => ExtensionSidebar, config?: { width: number; side?: string }) {
+				if (config?.side === "right") {
+					right?.dispose?.();
+					rightWidth = config.width;
+					if (factory) mounted.resolve();
+					else mounted = Promise.withResolvers<void>();
+					right = factory?.({ requestRender() {}, size: () => options }, {
+						fg: (_: string, s: string) => s, bold: (s: string) => s, bg: (_: string, s: string) => s,
+						inverse: (s: string) => s,
+					});
+					return;
+				}
 				panel?.dispose?.();
 				width = config?.width ?? 0;
 				panel = factory?.({ requestRender() {}, size: () => options }, {
@@ -96,6 +117,14 @@ function setup(conflict: boolean | string = false, focusKey?: string) {
 	}
 	return {
 		options, switched, focused, notices,
+		open: async (path: string, line?: number, session = "s1") => {
+			expect(tool.name).toBe("open_in_omp");
+			const caller = { ...ctx, cwd: import.meta.dir, sessionManager: { getSessionId: () => session } };
+			return (await tool.execute("id", { target: { type: "file", path, line } }, undefined, undefined, caller)).content[0].text;
+		},
+		right: () => right?.render(rightWidth, 14).join("\n") ?? "",
+		ready: () => mounted.promise,
+		close: () => right?.onMouse?.({ row: 0, col: rightWidth - 1, kind: "click" }),
 		emit: (name: string, event = {}) => listeners.get(name)!(event, ctx),
 		change: (index: number) => change!({ type: "status_changed", ref: agents[index] }),
 		command: (args: string) => handler(args, ctx),
@@ -108,6 +137,43 @@ function setup(conflict: boolean | string = false, focusKey?: string) {
 		resources: () => [!!keyHandler, !!change, timers],
 	};
 }
+
+test("file requests respect caller cwd and focus, retain the tree and never return file contents", async () => {
+	const t = setup();
+	t.options.dual = true;
+	t.options.columns = 180;
+	t.options.draft = "untouched";
+	t.emit("session_start");
+	try {
+		expect(await t.open("../index.ts", 1)).toBe("Preview opened.");
+		expect(t.right()).toContain("basename");
+		expect(t.lines()[0]).toContain("Projects");
+		expect(t.press("shift+right")).toBe(true);
+		expect(t.paste()).toBe(true);
+		t.press("escape");
+		expect(t.paste()).toBe(false);
+		const child = setup();
+		child.options.kind = "sub";
+		child.emit("session_start");
+		t.options.childSession = "other";
+		expect(await child.open("../package.json", 1, "other")).toContain("requested");
+		expect(await child.open("../README.md", 1, "other")).toContain("requested");
+		expect(t.right()).toContain("basename");
+		t.emit("agent_view_changed", { sessionId: "other", agentId: "Writer" });
+		await t.ready();
+		expect(t.right()).toContain("README.md");
+		t.close();
+		expect(t.right()).toBe("");
+		t.emit("agent_view_changed", { sessionId: "s1" });
+		expect(t.right()).toContain("basename");
+		expect(t.options.draft).toBe("untouched");
+		expect(await t.open("https://example.com")).toContain("Remote");
+		expect(await t.open("../index.ts", 0)).toContain("positive");
+		expect(await t.open(import.meta.path)).toBe("Preview opened.");
+		expect(t.right()).toContain("sidebar.test.ts");
+	} finally { t.emit("session_shutdown"); }
+	expect(t.right()).toBe("");
+});
 
 test("nested clicks focus exactly the displayed agent, collapse ancestors, and clear unread only on actual focus", async () => {
 	const t = setup();

@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { FilePane, registerPreview } from "./file-pane";
 import type {
 	AgentRef, ExtensionAPI, ExtensionCommandContext, ExtensionContext, ExtensionSidebar,
 	ExtensionTheme, ExtensionUiHost, KeyId, SessionInfo,
@@ -522,6 +523,8 @@ function sidebar(
 export default function extension(pi: ExtensionAPI) {
 	const configured = process.env.OMP_SIDEBAR_FOCUS_KEY?.trim().toLowerCase() ?? "shift+left";
 	let model: SidebarModel | undefined;
+	let preview: FilePane | undefined;
+	registerPreview(pi, () => preview);
 	let removeKey: (() => void) | undefined;
 	let removePaste: (() => void) | undefined;
 	let visible = true;
@@ -538,6 +541,7 @@ export default function extension(pi: ExtensionAPI) {
 	}
 	function reset(_: unknown, ctx: ExtensionContext) {
 		model?.reset();
+		preview?.show(ctx.sessionManager.getSessionId());
 		mount(ctx);
 	}
 	function dispose() {
@@ -545,6 +549,8 @@ export default function extension(pi: ExtensionAPI) {
 		removeKey = undefined;
 		removePaste?.();
 		removePaste = undefined;
+		preview?.dispose();
+		preview = undefined;
 		model?.dispose();
 		model = undefined;
 	}
@@ -554,6 +560,9 @@ export default function extension(pi: ExtensionAPI) {
 		const composer = ctx.ui.composer;
 		const canToggle = !!composer && !pi.getShortcutConflict(shortcut);
 		const focusKey = composer && focusShortcut(pi, configured);
+		if (ctx.ui.supportsRightSidebar) preview = new FilePane(pi, ctx, () => visible ? width : 0);
+		const right = preview && focusShortcut(pi, process.env.OMP_PREVIEW_FOCUS_KEY ?? "shift+right");
+		const toggleRight = preview && focusShortcut(pi, process.env.OMP_PREVIEW_TOGGLE_KEY ?? "ctrl+alt+f");
 		const panel = sidebar(pi, ctx, canToggle, focusKey, requested => {
 			const next = Math.max(20, Math.min(60, requested));
 			if (next === width) return;
@@ -561,7 +570,7 @@ export default function extension(pi: ExtensionAPI) {
 			mount(ctx, false);
 		});
 		model = panel;
-		if (composer && (canToggle || focusKey)) {
+		if (composer && (canToggle || focusKey || right || toggleRight)) {
 			let exitKey: string | undefined;
 			removeKey = composer.addKeyHandler(({ id, kind }) => {
 				if (kind === "press") exitKey = undefined;
@@ -569,6 +578,20 @@ export default function extension(pi: ExtensionAPI) {
 				if (canToggle && id === shortcut) {
 					if (kind === "press") toggle(ctx);
 					return true;
+				}
+				if (preview && id !== focusKey && (id === right || id === toggleRight)) {
+					if (kind === "press") {
+						if (panel.capturing(width)) panel.navigate("escape");
+						if (id === right) preview.focus(); else preview.toggle();
+					}
+					return true;
+				}
+				if (preview?.capturing()) {
+					if (id === focusKey) preview.blur();
+					else {
+						if (kind === "press" || kind === "repeat") preview.navigate(id);
+						return true;
+					}
 				}
 				if (!panel.capturing(width)) {
 					if (id !== focusKey) return false;
@@ -585,7 +608,7 @@ export default function extension(pi: ExtensionAPI) {
 				}
 				return true;
 			}, { capture: true });
-			if (focusKey) removePaste = composer.addPasteHandler(() => panel.capturing(width), { capture: true });
+			if (focusKey || right) removePaste = composer.addPasteHandler(() => panel.capturing(width) || !!preview?.capturing(), { capture: true });
 		}
 		reset(event, ctx);
 	});
@@ -595,7 +618,10 @@ export default function extension(pi: ExtensionAPI) {
 		if (model) ctx.ui.setSidebar?.(key, undefined);
 		dispose();
 	});
-	pi.on("agent_view_changed", event => model?.show(event.agentId));
+	pi.on("agent_view_changed", event => {
+		model?.show(event.agentId);
+		preview?.show(event.sessionId);
+	});
 	pi.on("agent_start", () => model?.activity());
 	pi.on("agent_end", () => model?.activity());
 	pi.on("turn_end", () => model?.activity());
@@ -605,6 +631,7 @@ export default function extension(pi: ExtensionAPI) {
 			if (!model) return ctx.ui.notify("Sidebar requires the fullscreen sidebar build of omp.", "warning");
 			const action = args.trim();
 			if (!action) return toggle(ctx);
+			if (action === "preview" && preview) return preview.toggle();
 			if (action === "open") return model.open(ctx);
 			if (action === "refresh") { await model.refresh(); return; }
 			const wasVisible = visible;

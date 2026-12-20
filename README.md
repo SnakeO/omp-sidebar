@@ -33,6 +33,16 @@ To try a local copy **instead of** installing it, clone [SnakeO/omp-sidebar](htt
 
 The default sidebar takes 32 columns including its divider. omp hides it in inline mode and whenever the transcript would have fewer than 60 columns. Start with a terminal at least 92 columns wide, or use `/sidebar width 24` for an 84-column terminal.
 
+## Right-hand preview
+
+On the dual-sidebar fork, `open_in_omp` takes `{"target":{"type":"file","path":"src/index.ts","line":42}}`. Paths are absolute or relative to the calling thread's working directory. Lines start at 1. The tool opens a read-only view and returns only status, never the file. Use `read` separately to inspect content.
+
+Projects stays on the left. The preview starts at 60 columns on the right (152 total with the default tree and 60 columns of chat). Drag its left edge to resize. Widen the terminal to restore a clipped preview. Click × or use **Ctrl+Alt+F** or `/sidebar preview` to hide or restore it. **Shift+Right** focuses the preview; use arrows, Page Up/Down, Home/End, or the mouse wheel. Esc returns to the draft. Override the two keys with `OMP_PREVIEW_TOGGLE_KEY` and `OMP_PREVIEW_FOCUS_KEY`; conflicts are skipped.
+
+Each local thread keeps its latest request and scroll position while the extension runs. Background requests wait until focus before reading the file. This requires a local interactive host with the calling agent registered; disconnected processes and remote paths aren't supported. No request is persisted to disk.
+
+Local regular files only, up to 2 MiB and 100,000 lines. Image previews use terminal color cells when decoding is available, with a 12 megapixel limit. Open unsupported or larger files manually. Hide the preview before sharing a screen with sensitive files.
+
 ## Using the tree
 
 Press **Shift+Left** in the composer to show and focus the tree. The inverted label is the keyboard cursor; the highlighted row still marks the transcript you're viewing.
