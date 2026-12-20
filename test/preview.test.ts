@@ -89,21 +89,121 @@ test("read failures do not expose the path or file contents", async () => {
 	await expect(loadPreview(fixture("many", "\n".repeat(100_001)))).rejects.toThrow(/Too many lines/);
 });
 
-test("PNG renders as bounded color cells, not a terminal image command, and falls back on limited-color terminals", async () => {
-	const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64");
-	const preview = await loadPreview(fixture("dot.png", png));
-	const rows = preview.render(30, 6, theme);
-	expect(rows[1]).toContain("\x1b[38;2;");
-	expect(rows[1]).toContain("▀");
+test("JSON formatting preserves duplicate keys, exact integers, strings and source locations", async () => {
+	const file = fixture("data.json", '{"id":9007199254740993,"id":{},\n"text":"a, } \\"b\\"", "items":[1,true]}');
+	const preview = await loadPreview(file, 2);
+	const rows = preview.render(40, 11, theme);
+	expect(rows[4]).toContain("\x1b[44m");
+	expect(rows[4]).toContain("\x1b[33m");
+	expect(rows.slice(1, 10).map(row => Bun.stripANSI(row).trimEnd())).toEqual([
+		"1 {", '2   "id": 9007199254740993,', '3   "id": {},', '4   "text": "a, } \\"b\\"",',
+		'5   "items": [', "6     1,", "7     true", "8   ]", "9 }",
+	]);
+	const invalid = await loadPreview(fixture("broken.json", '{"id":null,}'));
+	expect(Bun.stripANSI(invalid.render(30, 2, theme)[1]).trim()).toBe('1 {"id":null,}');
+});
+
+// A vertical red/blue split and four different corners, respectively.
+const split = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGP4z8DAwPCfAUIBABvyA/3MQfc+AAAAAElFTkSuQmCC", "base64");
+const corners = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFElEQVR4nGP4z8DAwPAfhP7/ZwAAHu8E/Gj7YDYAAAAASUVORK5CYII=", "base64");
+
+async function configured(name: string, value: string, path: string) {
+	const previous = process.env[name];
+	process.env[name] = value;
+	try { return await loadPreview(path); }
+	finally {
+		if (previous === undefined) delete process.env[name];
+		else process.env[name] = previous;
+	}
+}
+
+test("adaptive quadrant colors match the pixels, with explicit half-block and metadata overrides", async () => {
+	const path = fixture("split.png", split);
+	const cell = { w: 8, h: 8 };
+	const preview = await configured("OMP_PREVIEW_RENDERER", "unicode", path);
+	const unicode = preview.render(1, 3, theme, cell);
+	expect(unicode[1]).toContain("\x1b[38;2;255;0;0;48;2;0;0;255m▌");
+	expect(preview.images!()).toEqual([]);
+	const indexed = preview.render(1, 3, { ...theme, depth: "256" }, cell);
+	expect(indexed[1]).toContain("\x1b[38;5;196;48;5;21m▌");
+	const limited = preview.render(1, 3, { ...theme, depth: "16" }, cell);
+	expect(limited[1]).toContain("\x1b[91;104m▌");
+	const blocks = await configured("OMP_PREVIEW_RENDERER", "blocks", path);
+	expect(blocks.render(1, 3, theme, cell)[1]).toContain("▀");
+	expect(blocks.images!()).toEqual([]);
+	const meta = await configured("OMP_PREVIEW_RENDERER", "metadata", path);
+	const rows = meta.render(32, 4, theme);
+	expect(rows[1]).toContain("Open image manually");
+	expect(rows[2]).toContain("PNG · 2 × 2");
+	expect(meta.images!()).toEqual([]);
+});
+
+test("native fit, 1:1, zoom, pan and wheel share bounded geometry and safe text fallback", async () => {
+	const png = await new Bun.Image(corners).resize(320, 320).png().buffer();
+	const preview = await configured("OMP_PREVIEW_RENDERER", "auto", fixture("photo", png));
+	const rows = preview.render(24, 10, theme);
 	for (const row of rows) {
-		expect(Bun.stringWidth(row)).toBe(30);
+		expect(Bun.stringWidth(row)).toBe(24);
 		expect(row).not.toMatch(/\x1b(?!\[[\d;]*m)/);
 	}
-	const limited = preview.render(30, 6, { ...theme, depth: "16" });
-	expect(limited[1]).toContain("Image preview unavailable");
-	expect(limited[2]).toContain("PNG · 1 × 1");
-	const oversized = Buffer.from(png);
+	const fit = preview.images!()[0];
+	expect(fit).toMatchObject({ row: 1, col: 4, width: 16, height: 8, pixelWidth: 320, pixelHeight: 320 });
+	expect(await new Bun.Image(fit.png).metadata()).toMatchObject({ format: "png", width: 320, height: 320 });
+	expect(preview.images!()[0].png).toBe(fit.png);
+	preview.click!(1, 1);
+	expect(preview.render(24, 10, theme)).toBe(rows);
+	preview.click!(5, 12);
+	expect(preview.render(24, 10, theme)[9]).toContain("100%");
+	const actual = preview.images!()[0];
+	expect(actual).toMatchObject({ row: 1, col: 0, width: 24, height: 8, pixelWidth: 192, pixelHeight: 128 });
+	expect(await new Bun.Image(actual.png).metadata()).toMatchObject({ width: 192, height: 128 });
+	function move(key: string) {
+		preview.navigate(key);
+		preview.render(24, 10, theme);
+		return preview.images!()[0];
+	}
+	const right = move("right");
+	expect(right.png).not.toEqual(actual.png);
+	expect(move("down").png).not.toEqual(right.png);
+	expect(move("up").png).toEqual(right.png);
+	expect(move("left").png).toEqual(actual.png);
+	expect(move("+").pixelWidth).toBeLessThan(actual.pixelWidth);
+	expect(move("-").pixelWidth).toBe(actual.pixelWidth);
+	expect(move("0").png).toBe(fit.png);
+	expect(move("1").pixelHeight).toBe(actual.pixelHeight);
+	preview.click!(1, 0);
+	preview.render(24, 10, theme, { w: 10, h: 10 });
+	expect(preview.images!()[0]).toMatchObject({ col: 8, width: 8, height: 8 });
+	preview.render(24, 1, theme);
+	expect(preview.images!()).toEqual([]);
+});
+
+test("Markdown resolves local image bytes through the same capped renderer without nesting documents", async () => {
+	fixture("example.png", split);
+	fixture("not-an-image.png", "![recurse](not-an-image.png)");
+	const path = fixture("illustrated.MARKDOWN", "![sky](example.png)\n\n![bad](not-an-image.png)");
+	const view = await configured("OMP_PREVIEW_RENDERER", "auto", path);
+	view.render(24, 30, theme);
+	expect(view.images!()).toHaveLength(1);
+	expect(view.images!()[0]).toMatchObject({ pixelWidth: 2, pixelHeight: 2 });
+	const limited = await configured("OMP_PREVIEW_MAX_BYTES", "16", path);
+	limited.render(24, 30, theme);
+	expect(limited.images!()).toEqual([]);
+});
+
+test("image byte, pixel and output caps are independent of text limits and cannot be raised", async () => {
+	const large = await new Bun.Image(split).resize(2200, 300, { fit: "fill" }).png({ compressionLevel: 0 }).buffer();
+	expect(large.length).toBeGreaterThan(2 * 1024 * 1024);
+	const path = fixture("large", large);
+	const preview = await configured("OMP_PREVIEW_RENDERER", "auto", path);
+	preview.render(32, 16, theme);
+	expect(preview.images!()[0].pixelWidth).toBeLessThanOrEqual(2048);
+	await expect(configured("OMP_PREVIEW_MAX_BYTES", "100", path)).rejects.toThrow(/too large/);
+	await expect(configured("OMP_PREVIEW_MAX_PIXELS", "500", path)).rejects.toThrow(/too large/);
+	const huge = fixture("huge.png", Buffer.alloc(10 * 1024 * 1024 + 1));
+	await expect(configured("OMP_PREVIEW_MAX_BYTES", "99999999", huge)).rejects.toThrow(/too large/);
+	const oversized = Buffer.from(split);
 	oversized.writeUInt32BE(4000, 16);
 	oversized.writeUInt32BE(4000, 20);
-	await expect(loadPreview(fixture("oversized.png", oversized))).rejects.toThrow(/too large/);
+	await expect(configured("OMP_PREVIEW_MAX_PIXELS", "20000000", fixture("oversized.png", oversized))).rejects.toThrow(/too large/);
 });

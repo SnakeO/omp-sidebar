@@ -572,7 +572,7 @@ export default function extension(pi: ExtensionAPI) {
 		model = panel;
 		if (composer && (canToggle || focusKey || right || toggleRight)) {
 			let exitKey: string | undefined;
-			removeKey = composer.addKeyHandler(({ id, kind }) => {
+			removeKey = composer.addKeyHandler(({ id, kind, text }) => {
 				if (kind === "press") exitKey = undefined;
 				else if (id === exitKey) return true;
 				if (canToggle && id === shortcut) {
@@ -589,7 +589,7 @@ export default function extension(pi: ExtensionAPI) {
 				if (preview?.capturing()) {
 					if (id === focusKey) preview.blur();
 					else {
-						if (kind === "press" || kind === "repeat") preview.navigate(id);
+						if (kind === "press" || kind === "repeat") preview.navigate(id, text);
 						return true;
 					}
 				}
@@ -632,6 +632,7 @@ export default function extension(pi: ExtensionAPI) {
 			const action = args.trim();
 			if (!action) return toggle(ctx);
 			if (action === "preview" && preview) return preview.toggle();
+			if (action === "image-info" && preview) return ctx.ui.notify(preview.info(), "info");
 			if (action === "open") return model.open(ctx);
 			if (action === "refresh") { await model.refresh(); return; }
 			const wasVisible = visible;

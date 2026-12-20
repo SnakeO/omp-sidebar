@@ -54,6 +54,9 @@ export class FilePane {
 	#width = 60;
 	#painted = false;
 	#focused = false;
+	#fullscreen = false;
+	#query?: string;
+	#color = "unknown";
 	constructor(pi: ExtensionAPI, private ctx: ExtensionContext, private leftWidth: () => number) {
 		this.#session = ctx.sessionManager.getSessionId();
 		this.#bus.unref();
@@ -67,6 +70,8 @@ export class FilePane {
 	get #entry() { return this.#entries.get(this.#session); }
 	#unmount() {
 		this.#focused = this.#painted = false;
+		this.#fullscreen = false;
+		this.#query = undefined;
 		this.#host = undefined;
 		this.ctx.ui.setSidebar?.(key, undefined, { side: "right" });
 	}
@@ -74,21 +79,32 @@ export class FilePane {
 		this.#painted = false;
 		this.ctx.ui.setSidebar?.(key, (host, theme) => {
 			this.#host = host;
+			this.#color = theme.depth;
+			const offset = this.#fullscreen ? 0 : 1;
+			let columns = this.#width;
 			return {
 				render: (width, height) => {
+					columns = width;
 					this.#painted = height >= 3;
-					return view.render(width - 1, height, theme).map(line => " " + line);
+					const rows = view.render(width - offset, height, theme, host.imageInfo?.().cell).map(line => offset ? " " + line : line);
+					if (this.#query !== undefined && width >= 6) {
+						rows[0] = (offset ? " " : "") + "/" + Bun.sliceAnsi(this.#query, 0, width - offset - 4) + "█";
+					}
+					return rows;
 				},
+				images: () => (view.images?.() ?? []).map(image => ({ ...image, col: image.col + offset })),
 				onResize: width => {
 					const next = Math.max(24, Math.min(160, width));
 					if (next !== this.#width) { this.#width = next; this.#mount(view); }
 				},
 				onMouse: ({ row, col, kind }) => {
-					if (kind === "click" && row === 0 && col >= this.#width - 2) return this.toggle();
-					if (kind !== "click") { view.navigate(kind); host.requestRender(); }
+					if (kind === "click" && row === 0 && col >= columns - 2) return this.toggle();
+					if (kind === "click") view.click?.(row, col - offset);
+					else view.navigate(kind);
+					host.requestRender();
 				},
 			};
-		}, { side: "right", width: this.#width });
+		}, { side: "right", width: this.#width, fullscreen: this.#fullscreen });
 	}
 	async #show(entry: Entry): Promise<string> {
 		if (entry.view) { this.#mount(entry.view); return "Preview restored."; }
@@ -129,20 +145,48 @@ export class FilePane {
 		entry.hidden = !entry.hidden;
 		if (entry.hidden) this.#unmount(); else void this.#show(entry);
 	}
-	blur() { this.#focused = false; }
+	info() {
+		const info = this.#host?.imageInfo?.();
+		return `Terminal: ${process.env.TERM_PROGRAM ?? process.env.TERM ?? "unknown"} · Protocol: ${info?.protocol ?? "none"} · Color: ${this.#color} · Renderer: ${process.env.OMP_PREVIEW_RENDERER ?? "auto"} · Multiplexer: ${process.env.TMUX ? "tmux" : process.env.ZELLIJ ? "Zellij" : "none"}`;
+	}
+	blur() {
+		this.#focused = false;
+		this.#query = undefined;
+		if (this.#fullscreen) this.#setFullscreen(false);
+	}
+	#setFullscreen(value: boolean) {
+		const view = this.#entry?.view;
+		if (!view) return;
+		this.#fullscreen = value;
+		this.#mount(view);
+	}
 	focus() {
 		if (this.#entry?.hidden) this.toggle();
-		this.#focused = !!this.#host && !this.#focused;
+		if (this.#focused) this.blur();
+		else this.#focused = !!this.#host;
 		this.#host?.requestRender();
 	}
 	capturing() {
 		const size = this.#host?.size();
-		if (!size || !this.#painted || size.columns < this.#width + this.leftWidth() + 60 || size.rows < 3) this.blur();
+		if (!size || (!this.#fullscreen && (!this.#painted || size.columns < this.#width + this.leftWidth() + 60 || size.rows < 3))) this.blur();
 		return this.#focused;
 	}
-	navigate(id: string) {
-		if (id === "escape") this.blur();
-		else this.#entry?.view?.navigate(id.toLowerCase());
+	navigate(id: string, text?: string) {
+		const view = this.#entry?.view;
+		if (!view) return;
+		if (this.#query !== undefined) {
+			if (id === "escape") this.#query = undefined;
+			else if (id === "enter") {
+				view.search?.(this.#query);
+				this.#query = undefined;
+			} else if (id === "backspace") this.#query = Array.from(this.#query).slice(0, -1).join("");
+			else this.#query += (text ?? (id.length === 1 ? id : "")).replace(/[\p{Cc}\p{Cf}]/gu, "").slice(0, 256 - this.#query.length);
+		} else if (id === "escape") {
+			if (this.#fullscreen) this.#setFullscreen(false);
+			else this.blur();
+		} else if (id === "f") this.#setFullscreen(!this.#fullscreen);
+		else if ((id === "/" || text === "/") && view.search) this.#query = "";
+		else view.navigate(id === "shift+n" || text === "N" ? "N" : text === "+" ? "+" : id.toLowerCase());
 		this.#host?.requestRender();
 	}
 	dispose() { this.#bus.close(); this.#entries.clear(); this.#unmount(); }

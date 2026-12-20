@@ -41,7 +41,14 @@ Projects stays on the left. The preview starts at 60 columns on the right (152 t
 
 Each local thread keeps its latest request and scroll position while the extension runs. Background requests wait until focus before reading the file. This requires a local interactive host with the calling agent registered; disconnected processes and remote paths aren't supported. No request is persisted to disk.
 
-Local regular files only, up to 2 MiB and 100,000 lines. Image previews use terminal color cells when decoding is available, with a 12 megapixel limit. Open unsupported or larger files manually. Hide the preview before sharing a screen with sensitive files.
+Local regular files only: 2 MiB and 100,000 lines for text; 10 MiB and 12 megapixels for images. Hide the preview before sharing a screen with sensitive files.
+
+Press **Shift+Right** to use the preview keys. **F** expands it to fullscreen on supported builds; Esc returns to the sidebar, then to the composer.
+
+- Markdown renders by default. **R** toggles source, **O** shows the outline, **/** starts a search, Enter finds the match, **N** and **Shift+N** move between matches. Local image references can be previewed; remote images are never fetched automatically.
+- JSON is formatted for reading. No file is rewritten.
+- Images use omp's negotiated Kitty, iTerm2 or SIXEL graphics support. Multiplexers can limit which protocols are available. **+** and **-** zoom, **0** fits the image, **1** shows actual size, and arrows pan. Click an image to switch between fit and actual size.
+- `/sidebar image-info` shows the terminal and negotiated protocol with a preview open. `OMP_PREVIEW_RENDERER=auto` uses native graphics when available; `unicode`, `blocks`, and `metadata` select fallbacks. `OMP_PREVIEW_MAX_BYTES` and `OMP_PREVIEW_MAX_PIXELS` lower the image limits.
 
 ## Using the tree
 

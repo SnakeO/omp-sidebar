@@ -30,6 +30,7 @@ function setup(conflict: boolean | string = false, focusKey?: string) {
 	let panel: ExtensionSidebar | undefined;
 	let right: ExtensionSidebar | undefined;
 	let rightWidth = 0;
+	let fullscreen = false;
 	let tool!: { name: string; execute: (...args: unknown[]) => Promise<{ content: { text: string }[] }> };
 	let mounted = Promise.withResolvers<void>();
 	const schema = (o: unknown) => o;
@@ -85,10 +86,11 @@ function setup(conflict: boolean | string = false, focusKey?: string) {
 			notify(message: string) { notices.push(message); },
 			select: async (_: string, labels: string[]) => options.select(labels),
 			get supportsRightSidebar() { return options.dual; },
-			setSidebar(_: string, factory?: (...args: unknown[]) => ExtensionSidebar, config?: { width: number; side?: string }) {
+			setSidebar(_: string, factory?: (...args: unknown[]) => ExtensionSidebar, config?: { width: number; side?: string; fullscreen?: boolean }) {
 				if (config?.side === "right") {
 					right?.dispose?.();
-					rightWidth = config.width;
+					fullscreen = !!config.fullscreen;
+					rightWidth = fullscreen ? options.columns : config.width;
 					if (factory) mounted.resolve();
 					else mounted = Promise.withResolvers<void>();
 					right = factory?.({ requestRender() {}, size: () => options }, {
@@ -124,6 +126,7 @@ function setup(conflict: boolean | string = false, focusKey?: string) {
 		},
 		right: () => right?.render(rightWidth, 14).join("\n") ?? "",
 		ready: () => mounted.promise,
+		fullscreen: () => fullscreen,
 		close: () => right?.onMouse?.({ row: 0, col: rightWidth - 1, kind: "click" }),
 		emit: (name: string, event = {}) => listeners.get(name)!(event, ctx),
 		change: (index: number) => change!({ type: "status_changed", ref: agents[index] }),
@@ -137,6 +140,34 @@ function setup(conflict: boolean | string = false, focusKey?: string) {
 		resources: () => [!!keyHandler, !!change, timers],
 	};
 }
+
+test("Markdown focus, search and fullscreen isolate keys from the composer", async () => {
+	const t = setup();
+	t.options.dual = true;
+	t.options.columns = 180;
+	t.options.draft = "draft";
+	t.emit("session_start");
+	try {
+		await t.open("../README.md");
+		expect(t.right()).toContain("README.md");
+		t.press("shift+right");
+		t.press("f");
+		expect(t.fullscreen()).toBe(true);
+		t.right();
+		t.press("/");
+		for (const ch of "preview") t.press(ch);
+		expect(t.right()).toContain("/preview");
+		t.press("enter");
+		expect(t.right().toLowerCase()).toContain("preview");
+		t.press("escape");
+		expect(t.fullscreen()).toBe(false);
+		t.right();
+		expect(t.press("escape")).toBe(true);
+		expect(t.press("down")).toBe(false);
+		expect(t.options.draft).toBe("draft");
+		expect(t.lines()[0]).toContain("Projects");
+	} finally { t.emit("session_shutdown"); }
+});
 
 test("file requests respect caller cwd and focus, retain the tree and never return file contents", async () => {
 	const t = setup();
