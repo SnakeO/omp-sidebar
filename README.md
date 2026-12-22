@@ -37,7 +37,7 @@ The default sidebar takes 32 columns including its divider. omp hides it in inli
 
 On the dual-sidebar fork, `open_in_omp` takes `{"target":{"type":"file","path":"src/index.ts","line":42}}`. Paths are absolute or relative to the calling thread's working directory. Lines start at 1. The tool opens a read-only view and returns only status, never the file. Use `read` separately to inspect content.
 
-Projects stays on the left. The preview starts at 60 columns on the right (152 total with the default tree and 60 columns of chat). Drag its left edge to resize. Widen the terminal to restore a clipped preview. Click × or use **Ctrl+Alt+F** or `/sidebar preview` to hide or restore it. **Shift+Right** focuses the preview; use arrows, Page Up/Down, Home/End, or the mouse wheel. Esc returns to the draft. Override the two keys with `OMP_PREVIEW_TOGGLE_KEY` and `OMP_PREVIEW_FOCUS_KEY`; conflicts are skipped.
+Projects stays on the left. The preview starts at 60 columns on the right (152 total with the default tree and 60 columns of chat). Drag its left edge to resize. Widen the terminal to restore a clipped preview. Click × or use **Ctrl+Alt+F** or `/sidebar preview` to hide or restore it. **Shift+Right** focuses the preview; use arrows, Page Up/Down, Home/End, or the mouse wheel. A virtual scrollbar runs along the right edge when content overflows. The thumb is red at rest and turns blue while you drag it. Click the track to jump. Esc returns to the draft. Override the two keys with `OMP_PREVIEW_TOGGLE_KEY` and `OMP_PREVIEW_FOCUS_KEY`; conflicts are skipped.
 
 Each local thread keeps its latest request and scroll position while the extension runs. Background requests wait until focus before reading the file. This requires a local interactive host with the calling agent registered; disconnected processes and remote paths aren't supported. No request is persisted to disk.
 
@@ -52,13 +52,15 @@ Press **Shift+Right** to use the preview keys. **F** expands it to fullscreen on
 
 ## Using the tree
 
-Press **Shift+Left** in the composer to show and focus the tree. The inverted label is the keyboard cursor; the highlighted row still marks the transcript you're viewing.
+Press **Shift+Left** in the composer to show and focus the left sidebar. Press it again to alternate between **Projects** and **Messages**, or click either tab. The inverted label is the keyboard cursor; the highlighted project row still marks the transcript you're viewing.
+
+**Messages** lists user turns on the current branch, including scheduled prompts, oldest first. Click a message or press **Enter** to jump to it. Use Up/Down, Home/End, Page Up/Down or the wheel to browse. Double-click **↶** within half a second to open the native rewind choices for that turn. This does not rewind immediately. Child transcripts allow jumps only. On older hosts without message navigation, **Shift+Left** still toggles tree focus.
 
 ![Resized sidebar with the keyboard cursor on LoginTests and an unsent draft](screenshots/keyboard.png)
 
 - **Up / Down** move through visible rows, scrolling as needed. **Left** folds an open branch or moves to its parent. **Right** opens a folded branch or moves to its first child.
 - **Enter** acts like clicking the row. It toggles a project, shows more or fewer sessions, or returns to the composer after choosing an agent or an available session. Selecting a saved session never submits `/resume`; confirm it separately.
-- **Esc** or **Shift+Left** returns to the composer without choosing. While navigating, typing and pasting leave your draft alone. Clicking or scrolling the tree also ends keyboard navigation.
+- **Esc** returns to the composer without choosing. While navigating, typing and pasting leave your draft alone. Clicking or scrolling the sidebar also ends keyboard navigation.
 
 To change the focus key, set `OMP_SIDEBAR_FOCUS_KEY` before starting omp, for example `export OMP_SIDEBAR_FOCUS_KEY=ctrl+alt+y`. A free function key such as `f6` works too; `off` disables keyboard focus. Ordinary typing keys, conflicts with omp or another extension, and the visibility toggle **Ctrl+Alt+B** are not used for focus. The two shortcuts are checked independently.
 
@@ -68,6 +70,7 @@ To change the focus key, set `OMP_SIDEBAR_FOCUS_KEY` before starting omp, for ex
 - Click a project to fold it. Click the arrow beside a session or agent to fold just its children. Scroll over the sidebar to move the list. Each project shows its five most recent saved sessions before **+ more**.
 - Click a local agent's ID to focus its transcript, or click the current session to return to main. Agent IDs distinguish siblings with the same role. Rows show time since last activity and, where space allows, the agent's state. **live** means running; **done** means its result was accepted. The sidebar never displays raw activity text.
 - **●** marks an agent that stopped running outside the focused view. Viewing it clears the mark. **○** means parked; **!** means aborted.
+- Each subagent row has **×** at the right. Click **×** twice within half a second to stop that agent, close its session and remove it and its descendants. A single click only arms the confirmation; clicking elsewhere cancels it. Main stays open.
 - Click an inactive session from an empty, idle main prompt to fill in `/resume <id>`. Press Enter to confirm. A click never overwrites a draft or submits input. Alternatively, use `/sidebar open` to pick a session. A different project requires confirming the native `/resume` command so omp can switch the working directory safely.
 - **Busy** sessions are open or ownership could not be verified. They are excluded from the picker. Before switching, the plugin checks the session file's identity and ownership again. Finish current work, running subagents and queued messages first.
 
@@ -79,7 +82,7 @@ To change the focus key, set `OMP_SIDEBAR_FOCUS_KEY` before starting omp, for ex
 | `/sidebar open` | Pick an inactive session across projects. |
 | `/sidebar refresh` | Refresh saved sessions and ownership, for example after activity in another terminal. |
 
-Visibility and width are local to the running extension. The sidebar uses omp's session picker and live agent registry. Saved history is refreshed on demand and on session changes, not polled. The minute timer updates relative times only. The column displays folder names, session titles and agent names, not transcript excerpts, prompts or full paths. Consider hiding it before screen sharing.
+Visibility and width are local to the running extension. The sidebar uses omp's session picker and live agent registry. Saved history is refreshed on demand and on session changes, not polled. The minute timer updates relative times only. Projects shows folder names, session titles and agent names. Messages shows prompt excerpts; switch tabs or hide the sidebar before screen sharing.
 
 ## Test
 
