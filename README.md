@@ -59,6 +59,7 @@ Press **Shift+Left** in the composer to show and focus the left sidebar. Press i
 ![Resized sidebar with the keyboard cursor on LoginTests and an unsent draft](screenshots/keyboard.png)
 
 - **Up / Down** move through visible rows, scrolling as needed. **Left** folds an open branch or moves to its parent. **Right** opens a folded branch or moves to its first child.
+- Click **✎** beside any session or subagent to rename it without switching conversations. Enter saves, Esc cancels, and submitting an empty name restores the original. You can also use **R** or **F2** on the highlighted row or click **Rename** at the bottom of Projects. Names persist in your OMP profile (`omp-sidebar/names.sqlite`) across restarts and generated title changes. Only the sidebar and its session picker change; use the original agent ID for messages.
 - **Enter** acts like clicking the row. It toggles a project, shows more or fewer sessions, or returns to the composer after choosing an agent or an available session. Selecting a saved session never submits `/resume`; confirm it separately.
 - **Esc** returns to the composer without choosing. While navigating, typing and pasting leave your draft alone. Clicking or scrolling the sidebar also ends keyboard navigation.
 
@@ -80,6 +81,7 @@ To change the focus key, set `OMP_SIDEBAR_FOCUS_KEY` before starting omp, for ex
 | `/sidebar show` or `/sidebar hide` | Set visibility explicitly. |
 | `/sidebar width 28` | Show at the requested width, 20 to 60 columns. |
 | `/sidebar open` | Pick an inactive session across projects. |
+| `/sidebar rename` | Rename the focused agent or session without switching conversations. |
 | `/sidebar refresh` | Refresh saved sessions and ownership, for example after activity in another terminal. |
 
 Visibility and width are local to the running extension. The sidebar uses omp's session picker and live agent registry. Saved history is refreshed on demand and on session changes, not polled. The minute timer updates relative times only. Projects shows folder names, session titles and agent names. Messages shows prompt excerpts; switch tabs or hide the sidebar before screen sharing.

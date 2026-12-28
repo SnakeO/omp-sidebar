@@ -1,5 +1,6 @@
-import { existsSync } from "node:fs";
-import { basename } from "node:path";
+import { Database } from "bun:sqlite";
+import { existsSync, mkdirSync } from "node:fs";
+import { basename, join } from "node:path";
 import { FilePane, registerPreview } from "./file-pane";
 import type {
   AgentRef,
@@ -23,6 +24,7 @@ type Saved = Pick<SessionInfo, "id" | "cwd" | "path"> & { title: string; time: n
 interface SidebarModel {
   view(ui: ExtensionUiHost, theme: ExtensionTheme): ExtensionSidebar;
   open(ctx: ExtensionCommandContext): Promise<void>;
+  rename(): Promise<void>;
   refresh(): Promise<boolean>;
   reset(): void;
   activity(): void;
@@ -37,6 +39,8 @@ type Row = {
   id: string;
   label: string;
   depth: number;
+  nameKey?: string;
+  renameTarget?: AgentRef;
   branch?: string;
   gap?: boolean;
   saved?: boolean;
@@ -134,6 +138,11 @@ function sidebar(
     pi.pi;
   const registry = AgentRegistry.global();
   const manager = ctx.sessionManager;
+  const directory = join(pi.pi.getAgentDir(), key);
+  const namesFile = join(directory, "names.sqlite");
+  const names = new Map<string, string>();
+  let renaming = false;
+  let epoch = 0;
   const folded = new Set<string>();
   const expanded = new Set<string>();
   const unread = new Set<string>();
@@ -363,6 +372,59 @@ function sidebar(
     redraw();
   }
 
+  // Cache labels for rendering. Each edit affects one row, so two terminals
+  // naming different sessions never overwrite one another's changes.
+  function loadNames() {
+    if (!existsSync(namesFile)) return names.clear();
+    const db = new Database(namesFile, { readonly: true });
+    try {
+      const entries = db.query<{ id: string; label: string }, []>("SELECT id, label FROM names").all();
+      names.clear();
+      for (const { id, label } of entries) names.set(id, clean(label));
+    } finally {
+      db.close();
+    }
+  }
+
+  function saveName(id: string, label: string) {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const db = new Database(namesFile, { create: true });
+    try {
+      db.run("CREATE TABLE IF NOT EXISTS names (id TEXT PRIMARY KEY, label TEXT NOT NULL)");
+      if (label) db.run("INSERT OR REPLACE INTO names VALUES (?, ?)", [id, label]);
+      else db.run("DELETE FROM names WHERE id = ?", [id]);
+    } finally {
+      db.close();
+    }
+    if (label) names.set(id, label);
+    else names.delete(id);
+    invalidateHits();
+    redraw();
+  }
+
+  async function rename(row = tree().find((r) => r.id === (cursor ?? `a:${focused}`))) {
+    if (renaming) return;
+    if (!row?.nameKey) return ctx.ui.notify("Select a session or agent to rename.", "info");
+    const { nameKey, renameTarget: agent } = row;
+    const start = epoch;
+    const current = () => start === epoch && (!agent ||
+      (registry.get(agent.id) === agent && !closing.has(agent) && !killed.has(agent)));
+    if (!current()) return;
+    renaming = true;
+    interrupt();
+    try {
+      const value = await ctx.ui.input(`Rename: ${row.label}`, "New sidebar name · blank restores original");
+      if (value === undefined || !current()) return;
+      const label = clean(value);
+      if (!label && value.trim()) return ctx.ui.notify("Enter a visible name.", "warning");
+      if (label || names.has(nameKey)) saveName(nameKey, label);
+    } catch {
+      ctx.ui.notify("Couldn't save the sidebar name.", "warning");
+    } finally {
+      renaming = false;
+    }
+  }
+
   function history(rows: SessionInfo[]) {
     const groups = new Map<string, Saved[]>([[manager.getCwd(), []]]);
     const entries: Saved[] = [];
@@ -389,6 +451,12 @@ function sidebar(
 
   async function refresh() {
     const id = ++refreshId;
+    try {
+      loadNames();
+      redraw();
+    } catch {
+      ctx.ui.notify("Couldn't load sidebar names. Showing the last known titles.", "warning");
+    }
     try {
       const { sessions, complete } = await SessionManager.listAllForPicker();
       const preview = id === refreshId && !saved.length && sessions.length > 0;
@@ -446,7 +514,7 @@ function sidebar(
     if (!choices.length) return warn("No inactive sessions available.");
     const now = Date.now();
     const labels = choices.map(
-      (s, i) => `${i + 1}. ${project(s.cwd)} / ${s.title} · ${age(s.time, now)}`,
+      (s, i) => `${i + 1}. ${project(s.cwd)} / ${names.get(s.id) || s.title} · ${age(s.time, now)}`,
     );
     const choice = await command.ui.select("Open session", labels);
     if (!choice) return;
@@ -531,8 +599,11 @@ function sidebar(
             : selected || unread.has(id)
               ? "accent"
               : "dim";
+      const nameKey = ref ? JSON.stringify([root, id, ref.sessionFile ?? ref.createdAt]) : root;
       rows.push({
         id: `a:${id}`,
+        nameKey,
+        renameTarget: ref,
         depth,
         selected,
         fold,
@@ -540,7 +611,7 @@ function sidebar(
         tone,
         branch: ref ? guides + (last ? "└─" : "├─") : undefined,
         // displayName can be the same role ("task") for every sibling. Activity text can include input.
-        label: ref ? clean(id) : clean(manager.getSessionName()) || "Current session",
+        label: names.get(nameKey) || (ref ? clean(id) : clean(manager.getSessionName()) || "Current session"),
         status: status === "running" ? "live" : ref?.lifecycle?.acceptedAt ? "done" : ref?.status,
         tail: age(ref?.lastActivity ?? activity, now),
         agent: ref && ctx.ui.closeAgent ? ref : undefined,
@@ -572,7 +643,8 @@ function sidebar(
         rows.push({
           id: `s:${entry.id}`,
           depth: 1,
-          label: entry.title,
+          nameKey: entry.id,
+          label: names.get(entry.id) || entry.title,
           tail: locked ? "busy" : age(entry.time, now),
           saved: true,
           gap: current && i === 0,
@@ -623,6 +695,10 @@ function sidebar(
     if (!row) return blur();
     let next = index;
     switch (id) {
+      case "r":
+      case "f2":
+        if (row.nameKey) void rename(row);
+        return;
       case "up":
         next--;
         break;
@@ -789,8 +865,10 @@ function sidebar(
           }
           const reserved = row.agent ? 3 : 0;
           const indent = Math.min(row.depth * 2, content - 14) + 1;
-          const prefix = row.branch
-            ? "   " + theme.fg("muted", row.branch.slice(3 - indent))
+          // Use the existing three-cell gutter, leaving fold, pause and close in place.
+          const prefix = row.nameKey
+            ? theme.fg(row.selected || cursor === row.id ? "accent" : "muted", " ✎ ") +
+              (row.branch ? theme.fg("muted", row.branch.slice(3 - indent)) : "")
             : " ".repeat(indent);
           const disclosure = row.fold ? (folded.has(row.id) ? "▸" : "▾") : "";
           const icon = disclosure + (row.marker ?? "") || " ";
@@ -825,6 +903,7 @@ function sidebar(
           const screenRow = lines.length;
           hits[screenRow] = (col) => {
             if (col >= content) return;
+            if (row.nameKey && col < 3) return void rename(row);
             if (row.agent && col >= content - 3) closeAgent(row.agent, screenRow);
             else {
               interrupt();
@@ -838,8 +917,16 @@ function sidebar(
         const position = maxOffset ? `${offset + 1}/${rows.length} ` : "";
         const room = content - position.length;
         let footer = failure ? " /sidebar refresh" : picked ? " → /sidebar open" : " /sidebar open";
+        const target = rows.find((r) => r.id === (cursor ?? `a:${focused}`));
         if (arm?.kind === "agent") footer = "Click × again";
-        else if (cursor) footer = room >= 18 ? " Esc back · ↑↓ ↵" : " Esc back";
+        else if (target?.nameKey && (cursor || (!failure && !picked))) {
+          const action = cursor ? " R Rename" : " Rename";
+          const hint = cursor ? " · Esc back" : focusKey ? ` · ${focusKey}` : "";
+          footer = action + (action.length + hint.length <= room ? hint : "");
+          hits[height - 1] = (col) => {
+            if (col < action.length) void rename(target);
+          };
+        } else if (cursor) footer = room >= 18 ? " Esc back · ↑↓ ↵" : " Esc back";
         else if (focusKey && footer.length + focusKey.length + 3 <= room)
           footer += ` · ${focusKey}`;
         lines.push(
@@ -877,6 +964,7 @@ function sidebar(
   return {
     view,
     open,
+    rename,
     refresh,
     navigate,
     interrupt,
@@ -891,6 +979,7 @@ function sidebar(
       return false;
     },
     reset() {
+      epoch++;
       invalidateHits();
       messages = undefined;
       blur();
@@ -921,6 +1010,7 @@ function sidebar(
       redraw();
     },
     dispose() {
+      epoch++;
       ++refreshId;
       invalidateHits();
       unsubscribe();
@@ -1051,7 +1141,7 @@ export default function extension(pi: ExtensionAPI) {
   pi.on("agent_end", () => model?.activity());
   pi.on("turn_end", () => model?.activity());
   pi.registerCommand("sidebar", {
-    description: "Toggle projects and agents, or use open, refresh, show, hide, width 20..60",
+    description: "Toggle projects and agents, or use rename, open, refresh, show, hide, width 20..60",
     async handler(args, ctx) {
       if (!model)
         return ctx.ui.notify("Sidebar requires the fullscreen sidebar build of omp.", "warning");
@@ -1060,6 +1150,7 @@ export default function extension(pi: ExtensionAPI) {
       if (action === "preview" && preview) return preview.toggle();
       if (action === "image-info" && preview) return ctx.ui.notify(preview.info(), "info");
       if (action === "open") return model.open(ctx);
+      if (action === "rename") return model.rename();
       if (action === "refresh") {
         await model.refresh();
         return;
@@ -1070,7 +1161,7 @@ export default function extension(pi: ExtensionAPI) {
         width = Number(action.slice(5));
         visible = true;
       } else
-        return ctx.ui.notify("/sidebar [show | hide | open | refresh | width 20..60]", "warning");
+        return ctx.ui.notify("/sidebar [show | hide | rename | open | refresh | width 20..60]", "warning");
       mount(ctx, !wasVisible);
     },
   });

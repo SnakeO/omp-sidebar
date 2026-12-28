@@ -72,6 +72,8 @@ function setup(
     rows: 14,
     dual: false,
     childSession: "",
+    agentDir: join(tmpdir(), `sidebar-test-${crypto.randomUUID()}`),
+    input: async (): Promise<string | undefined> => undefined,
     messages,
     navigate: async () => true,
     closeAgent: undefined as undefined | ((id: string) => Promise<boolean>),
@@ -115,6 +117,7 @@ function setup(
     pi: {
       canonicalKeyId: (id: string) => id.replace("alt+ctrl+", "ctrl+alt+"),
       MAIN_AGENT_ID: "Main",
+      getAgentDir: () => options.agentDir,
       AgentRegistry: {
         global: () => ({
           list: () => agents,
@@ -194,6 +197,7 @@ function setup(
           };
         },
       },
+      input: () => options.input(),
       getEditorText: () => options.draft,
       setEditorText: (text: string) => {
         options.draft = text;
@@ -999,6 +1003,108 @@ test("picker excludes active or uncertain leases and rechecks identity, leases a
   t.options.select = () => undefined;
   await t.command("open");
   expect(t.switched).toEqual([]);
+});
+
+test("sidebar names survive restart and title updates, scoped to a session without changing agent IDs", async () => {
+  const t = setup();
+  const dir = mkdtempSync(join(tmpdir(), "sidebar-names-"));
+  try {
+    t.options.agentDir = dir;
+    t.options.draft = "unfinished";
+    t.emit("session_start");
+    await t.command("refresh");
+    t.options.input = async () => "Main work";
+    await t.command("rename");
+    t.options.current.title = "New AI title";
+    expect(t.lines()[2]).toContain("Main work");
+    t.press("shift+left");
+    t.press("down");
+    t.press("down");
+    t.options.input = async () => "\x1b[31mReview notes\x1b[0m\nprivate";
+    t.press("r");
+    await Promise.resolve();
+    expect(t.lines()[4]).toContain("Review notes");
+    expect(t.lines()[4]).not.toMatch(/private|\x1b\[31m/);
+    t.press("enter");
+    expect(t.focused).toEqual(["Reader"]);
+    expect(t.options.draft).toBe("unfinished");
+    t.emit("session_shutdown");
+
+    const u = setup();
+    u.options.agentDir = dir;
+    u.emit("session_start");
+    await u.command("refresh");
+    expect(u.lines()[4]).toContain("Review notes");
+    u.options.current = u.options.sessions[1];
+    u.emit("session_switch");
+    await u.command("refresh");
+    expect(u.lines()[4]).toContain("Reader");
+    expect(u.lines().join("\n")).toContain("Main work");
+    u.options.input = async () => "Archived";
+    u.press("shift+left");
+    u.press("down");
+    u.press("down");
+    u.press("down");
+    u.press("f2");
+    await Promise.resolve();
+    expect(u.lines().join("\n")).toContain("Archived");
+    u.options.current = u.options.sessions[0];
+    u.emit("session_switch");
+    await u.command("refresh");
+    expect(u.lines()[2]).toContain("Archived");
+    u.options.input = async () => "";
+    u.mouse(13, 3);
+    await Promise.resolve();
+    expect(u.lines()[2]).toContain("Active");
+    u.emit("session_shutdown");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pencil renames the clicked row without selecting it or touching the draft", async () => {
+  const t = setup(true);
+  const dir = mkdtempSync(join(tmpdir(), "sidebar-pencil-"));
+  t.options.agentDir = dir;
+  t.options.draft = "in progress";
+  t.emit("session_start");
+  try {
+    await t.command("refresh");
+    expect(t.lines()[1]).not.toContain("✎");
+    for (const [row, name] of [[2, "Main"], [4, "Child"], [6, "Saved"]] as const) {
+      const col = Bun.stripANSI(t.lines()[row]).indexOf("✎");
+      expect(col).toBe(1);
+      t.options.input = async () => name;
+      t.mouse(row, col);
+      await Promise.resolve();
+      expect(t.lines()[row]).toContain(name);
+    }
+    expect(t.focused).toEqual([]);
+    expect(t.switched).toEqual([]);
+    expect(t.options.draft).toBe("in progress");
+  } finally {
+    t.emit("session_shutdown");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cancel and a replaced subagent cannot write a stale name", async () => {
+  const t = setup();
+  t.emit("session_start");
+  await t.command("refresh");
+  await t.command("rename");
+  expect(t.lines()[2]).toContain("Active");
+  const dialog = Promise.withResolvers<string>();
+  t.options.input = () => dialog.promise;
+  t.press("shift+left");
+  t.press("down");
+  t.press("r");
+  t.options.agents[0] = { ...t.options.agents[0] };
+  t.change(0, "registered");
+  dialog.resolve("Old name");
+  await dialog.promise;
+  expect(t.lines()[3]).toContain("Writer");
+  t.emit("session_shutdown");
 });
 
 test("no registration in children or noninteractive contexts; release shortcuts, timers and registry subscriptions", async () => {
