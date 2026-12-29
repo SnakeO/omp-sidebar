@@ -1,7 +1,7 @@
 import { realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
-import { clean, fit, type Cell, type Preview, type SidebarImage } from "./preview";
+import { clean, fit, type Cell, type HoverSpan, type Preview, type SidebarImage } from "./preview";
 
 type Theme = ExtensionTheme & { renderMarkdown?(source: string, width: number): readonly string[] };
 type Block = {
@@ -198,7 +198,7 @@ function webLink(href: string) {
 function links(
   row: string,
   anchors: Map<string, number>,
-  hit: (from: number, to: number, line: number) => void,
+  hit: (from: number, to: number, line?: number) => void,
 ) {
   if (!row.includes("\x1b]8;")) return row;
   let local: number | undefined,
@@ -206,13 +206,15 @@ function links(
     external = false;
   return row.replace(osc8, (marker, href: string, offset: number) => {
     if (!href) {
-      if (local !== undefined) hit(start, Bun.stringWidth(row.slice(0, offset)), local);
+      if (local !== undefined || external) hit(start, Bun.stringWidth(row.slice(0, offset)), local);
+      const close = external ? marker : "";
       local = undefined;
-      return external ? marker : "";
+      external = false;
+      return close;
     }
     external = !!webLink(href);
     local = href.startsWith("#") ? anchors.get(decode(href.slice(1))) : undefined;
-    if (local !== undefined) start = Bun.stringWidth(row.slice(0, offset));
+    if (local !== undefined || external) start = Bun.stringWidth(row.slice(0, offset));
     return external ? marker : "";
   });
 }
@@ -249,8 +251,12 @@ export async function markdownPreview(
   const rows: Row[] = [],
     placements: SidebarImage[] = [];
   let visible: SidebarImage[] = [];
-  const hits: { row: number; from: number; to: number; line: number }[] = [];
+  const hits: (HoverSpan & { line?: number })[] = [];
   let frame: string[] | undefined;
+
+  function hitAt(row: number, col: number) {
+    return hits.find((hit) => hit.row === row && hit.from <= col && col < hit.to);
+  }
 
   function jump(line: number) {
     outline = false;
@@ -326,6 +332,7 @@ export async function markdownPreview(
     render(width, height, theme, cell) {
       if (height <= 0 || width <= 0) {
         visible = [];
+        hits.length = 0;
         frame = undefined;
         return [];
       }
@@ -409,9 +416,10 @@ export async function markdownPreview(
       return frame;
     },
     images: () => visible,
+    hover: hitAt,
     click(row, col) {
-      const hit = hits.find((hit) => hit.row === row && hit.from <= col && col < hit.to);
-      if (hit) jump(hit.line);
+      const hit = hitAt(row, col);
+      if (hit?.line !== undefined) jump(hit.line);
     },
     search(text) {
       query = text.toLowerCase();

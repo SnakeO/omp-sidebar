@@ -17,12 +17,16 @@ export type SidebarImage = {
 
 export type Cell = { w: number; h: number };
 export type ScrollState = { offset: number; page: number; total: number };
+// Cells to emphasize in the cached frame. Keep the same object while the pointer
+// stays on one target, so motion inside a label doesn't schedule another paint.
+export type HoverSpan = { row: number; from: number; to: number };
 
 export interface Preview {
   render(width: number, height: number, theme: ExtensionTheme, cell?: Cell): string[];
   images?(): readonly SidebarImage[];
   navigate(key: string): void;
   click?(row: number, col: number): void;
+  hover?(row: number, col: number): HoverSpan | undefined;
   search?(query: string): void;
   scroll?(): ScrollState | undefined;
   scrollTo?(offset: number): void;

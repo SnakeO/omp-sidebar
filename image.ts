@@ -2,7 +2,7 @@ import { basename } from "node:path";
 import { promisify } from "node:util";
 import { crc32, deflate, deflateSync, inflateSync } from "node:zlib";
 import type { ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
-import { clean, fit, type Preview, type SidebarImage } from "./preview";
+import { clean, fit, type HoverSpan, type Preview, type SidebarImage } from "./preview";
 
 const maxEdge = 2048;
 const compress = promisify(deflate);
@@ -145,6 +145,11 @@ export async function imagePreview(path: string, bytes: Buffer, maxPixels: numbe
 	}
 	let zoom: number | undefined, contain = 1, cx = 0.5, cy = 0.5;
 	let box: Rectangle | undefined, src: Rectangle | undefined;
+	let zoomLabel: HoverSpan | undefined;
+	function imageAt(row: number, col: number) {
+		if (!box || row < box.row || col < box.col || row >= box.row + box.height || col >= box.col + box.width) return;
+		return box;
+	}
 	let placement: SidebarImage[] = [];
 	let cache: { width: number; height: number; theme: ExtensionTheme; cw: number; ch: number; rows: string[] } | undefined;
 	function pan(x: number, y: number) {
@@ -158,6 +163,7 @@ export async function imagePreview(path: string, bytes: Buffer, maxPixels: numbe
 			const { w: cw, h: ch } = cell;
 			if (cache?.width === width && cache.height === height && cache.theme === theme && cache.cw === cw && cache.ch === ch) return cache.rows;
 			box = undefined;
+			zoomLabel = undefined;
 			placement = [];
 			cache = undefined;
 			if (width <= 0 || height <= 0) return [];
@@ -184,6 +190,8 @@ export async function imagePreview(path: string, bytes: Buffer, maxPixels: numbe
 			paint(image, src, box, theme, !quadrants || renderer === "blocks", rows);
 			if (height > 2) {
 				const label = zoom === undefined ? "Fit" : `${Math.round(scale * 100)}%`;
+				// Native graphics cover the body. Highlight the zoom control outside it.
+				if (!embedded) zoomLabel = { row: height - 1, from: 0, to: Math.min(label.length, width) };
 				rows[height - 1] = theme.fg("dim", fit(`${label} · ${info}`, width));
 			}
 			cache = { width, height, theme, cw, ch, rows };
@@ -195,10 +203,12 @@ export async function imagePreview(path: string, bytes: Buffer, maxPixels: numbe
 			}
 			return placement;
 		},
+		hover: (row, col) => imageAt(row, col) ? zoomLabel : undefined,
 		click(row, col) {
-			if (!box || !src || !image || row < box.row || col < box.col || row >= box.row + box.height || col >= box.col + box.width) return;
-			cx = (col - box.col + 0.5) / box.width;
-			cy = (row - box.row + 0.5) / box.height;
+			const hit = imageAt(row, col);
+			if (!hit) return;
+			cx = (col - hit.col + 0.5) / hit.width;
+			cy = (row - hit.row + 0.5) / hit.height;
 			zoom = zoom === undefined ? 1 : undefined;
 			cache = undefined;
 		},

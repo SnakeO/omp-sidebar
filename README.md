@@ -52,9 +52,9 @@ Press **Shift+Right** to use the preview keys. **F** expands it to fullscreen on
 
 ## Using the tree
 
-Press **Shift+Left** in the composer to show and focus the left sidebar. Press it again to alternate between **Projects** and **Messages**, or click either tab. The inverted label is the keyboard cursor; the highlighted project row still marks the transcript you're viewing.
+Press **Shift+Left** to cycle through **Projects** (the agent tree), **Messages**, and **hidden**. Press it again to reopen the tree. Click either tab to switch directly. The inverted label is the keyboard cursor; the highlighted project row still marks the transcript you're viewing.
 
-**Messages** lists user turns on the current branch, including scheduled prompts, oldest first. Click a message or press **Enter** to jump to it. Use Up/Down, Home/End, Page Up/Down or the wheel to browse. Double-click **↶** within half a second to open the native rewind choices for that turn. This does not rewind immediately. Child transcripts allow jumps only. On older hosts without message navigation, **Shift+Left** still toggles tree focus.
+**Messages** lists user turns on the current branch, including scheduled prompts, oldest first. Click a message or press **Enter** to jump to it. Use Up/Down, Home/End, Page Up/Down or the wheel to browse. Double-click **↶** within half a second to open the native rewind choices for that turn. This does not rewind immediately. Child transcripts allow jumps only. On older hosts without message navigation, **Shift+Left** skips Messages.
 
 ![Resized sidebar with the keyboard cursor on LoginTests and an unsent draft](screenshots/keyboard.png)
 
@@ -68,9 +68,12 @@ To change the focus key, set `OMP_SIDEBAR_FOCUS_KEY` before starting omp, for ex
 ### Mouse and session controls
 
 - Hover over the divider to reveal the resize grip. If the terminal doesn't report hover, the grip stays in the middle. Drag anywhere on the divider to resize the sidebar from 20 to 60 columns. The transcript keeps at least 60 columns. Hiding and showing the tree preserves its width.
+- Projects starts with only the current session and its subagents. Click **See All Sessions** at the bottom to browse saved chats across projects. **Current Session Only** switches back. Switching sessions also resets the view.
+- On terminals that report pointer movement, hovering highlights the target without selecting a row, moving keyboard focus or opening a session.
 - Click a project to fold it. Click the arrow beside a session or agent to fold just its children. Scroll over the sidebar to move the list. Each project shows its five most recent saved sessions before **+ more**.
 - Click a local agent's ID to focus its transcript, or click the current session to return to main. Agent IDs distinguish siblings with the same role. Rows show time since last activity and, where space allows, the agent's state. **live** means running; **done** means its result was accepted. The sidebar never displays raw activity text.
 - **●** marks an agent that stopped running outside the focused view. Viewing it clears the mark. **○** means parked; **!** means aborted.
+- Click **Pause** beside **×** to pause just that running subagent. Work already in progress can finish: **…** means pausing and **‖** means paused. Click **Resume** to continue the same run or cancel a pending pause. On narrow rows the buttons are **‖** and **▶**. Only controllable subagents show these buttons. Interrupting main with **Esc** leaves its subagents running.
 - Each subagent row has **×** at the right. Click **×** twice within half a second to stop that agent, close its session and remove it and its descendants. A single click only arms the confirmation; clicking elsewhere cancels it. Main stays open.
 - Click an inactive session from an empty, idle main prompt to fill in `/resume <id>`. Press Enter to confirm. A click never overwrites a draft or submits input. Alternatively, use `/sidebar open` to pick a session. A different project requires confirming the native `/resume` command so omp can switch the working directory safely.
 - **Busy** sessions are open or ownership could not be verified. They are excluded from the picker. Before switching, the plugin checks the session file's identity and ownership again. Finish current work, running subagents and queued messages first.
@@ -84,7 +87,7 @@ To change the focus key, set `OMP_SIDEBAR_FOCUS_KEY` before starting omp, for ex
 | `/sidebar rename` | Rename the focused agent or session without switching conversations. |
 | `/sidebar refresh` | Refresh saved sessions and ownership, for example after activity in another terminal. |
 
-Visibility and width are local to the running extension. The sidebar uses omp's session picker and live agent registry. Saved history is refreshed on demand and on session changes, not polled. The minute timer updates relative times only. Projects shows folder names, session titles and agent names. Messages shows prompt excerpts; switch tabs or hide the sidebar before screen sharing.
+Visibility and width are local to the running extension. The sidebar uses omp's session picker and live agent registry. Saved history loads on demand, not on startup. The minute timer updates relative times only. Messages shows prompt excerpts; switch tabs or hide the sidebar before screen sharing.
 
 ## Test
 

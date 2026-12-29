@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ExtensionUiHost } from "@oh-my-pi/pi-coding-agent";
-import { fit, loadPreview, type Preview } from "./preview";
+import { fit, loadPreview, type HoverSpan, type Preview } from "./preview";
 
 type Request = { session: string; agent: string; path: string; line?: number };
 type Entry = { request: Request; view?: Preview; hidden?: boolean; loading?: Promise<string> };
@@ -81,7 +81,6 @@ export class FilePane {
   #fullscreen = false;
   #query?: string;
   #color = "unknown";
-  #renderWidth = 0;
   #scroller:
     | {
         readonly top: number;
@@ -119,7 +118,6 @@ export class FilePane {
     this.#fullscreen = false;
     this.#query = undefined;
     this.#host = undefined;
-    this.#renderWidth = 0;
     this.#scroller = undefined;
     this.#scrollDrag = undefined;
     this.ctx.ui.setSidebar?.(key, undefined, { side: "right" });
@@ -134,21 +132,28 @@ export class FilePane {
         this.#host = host;
         this.#color = theme.depth;
         const offset = this.#fullscreen ? 0 : 1;
-        let columns = this.#width;
+        let contentWidth = 0;
+        let pointerRow = -1,
+          pointerCol = -1;
+        let hover: HoverSpan | "close" | "thumb" | number | undefined;
+        let closeCol = -1;
+        const target = () => {
+          if (pointerRow < 0 || this.#scrollDrag !== undefined) return;
+          if (pointerCol < offset) return;
+          if (pointerRow === 0) return pointerCol === closeCol ? "close" : undefined;
+          const sc = this.#scroller;
+          if (pointerCol === offset + contentWidth && sc && pointerRow <= sc.track)
+            return pointerRow >= sc.top && pointerRow < sc.top + sc.size ? "thumb" : pointerRow;
+          return view.hover?.(pointerRow, pointerCol - offset);
+        };
         return {
           render: (width, height) => {
-            columns = width;
             this.#painted = height >= 3;
-            this.#renderWidth = width;
             const lane = width - offset > 1 ? 1 : 0;
-            const contentWidth = Math.max(0, width - offset - lane);
+            contentWidth = Math.max(0, width - offset - lane);
             const content = view.render(contentWidth, height, theme, host.imageInfo?.().cell);
-            const rows = content.map((line) => (offset ? " " + line : line));
-            if (this.#query !== undefined && contentWidth >= 5) {
-              const field =
-                "/" + Bun.sliceAnsi(this.#query, 0, Math.max(0, contentWidth - 4)) + "█";
-              rows[0] = (offset ? " " : "") + fit(field, contentWidth);
-            }
+            const query = contentWidth >= 5 ? this.#query : undefined;
+            closeCol = content.length && query === undefined ? offset + contentWidth - 1 : -1;
             const state = lane ? view.scroll?.() : undefined;
             this.#scroller = undefined;
             if (lane && state && state.page > 0 && state.total > state.page && height > 1) {
@@ -163,12 +168,31 @@ export class FilePane {
                 max > 0 ? Math.round((Math.max(0, Math.min(max, state.offset)) / max) * travel) : 0;
               this.#scroller = { top: 1 + top, size, track, travel, max };
             }
-            if (!lane) return rows;
-            const thumb = this.#scrollDrag === undefined ? theme.fg("error", "┃") : theme.fg("accent", "█");
-            const track = theme.fg("dim", "│");
+            // Re-hit-test after scrolling or reflow without changing the view's cached rows.
+            hover = target();
             const sc = this.#scroller;
-            return rows.map((line, row) => {
+            const thumb = !sc
+              ? ""
+              : this.#scrollDrag !== undefined
+                ? theme.fg("accent", "█")
+                : theme.fg("error", hover === "thumb" ? "█" : "┃");
+            const track = sc ? theme.fg("dim", "│") : "";
+            return content.map((line, row) => {
+              if (row === 0 && query !== undefined) {
+                line = fit("/" + Bun.sliceAnsi(query, 0, contentWidth - 4) + "█", contentWidth);
+              } else if (row === 0 && hover === "close") {
+                line = Bun.sliceAnsi(line, 0, contentWidth - 1) + theme.inverse(theme.fg("error", "×"));
+              } else if (typeof hover === "object" && hover.row === row) {
+                const { from, to } = hover;
+                line =
+                  Bun.sliceAnsi(line, 0, from) +
+                  theme.inverse(Bun.sliceAnsi(line, from, to)) +
+                  Bun.sliceAnsi(line, to, contentWidth);
+              }
+              if (offset) line = " " + line;
+              if (!lane) return line;
               if (row === 0 || !sc) return line + " ";
+              if (hover === row) return line + theme.inverse(theme.fg("accent", "│"));
               return line + (row >= sc.top && row < sc.top + sc.size ? thumb : track);
             });
           },
@@ -182,15 +206,15 @@ export class FilePane {
             }
           },
           onMouse: ({ row, col, kind }) => {
-            const width = this.#renderWidth || columns;
-            if (kind === "move" || kind === "release" || kind === "leave") {
-              if (kind === "leave" || kind === "release") {
-                if (this.#scrollDrag !== undefined) {
-                  this.#scrollDrag = undefined;
-                  host.requestRender();
-                }
-                return;
+            if (kind === "leave" || kind === "release") {
+              pointerRow = pointerCol = -1;
+              if (this.#scrollDrag !== undefined || hover !== undefined) {
+                this.#scrollDrag = hover = undefined;
+                host.requestRender();
               }
+              return;
+            }
+            if (kind === "move") {
               const sc = this.#scroller;
               if (this.#scrollDrag !== undefined && sc && view.scrollTo) {
                 const thumb = Math.max(0, Math.min(sc.travel, row - 1 - this.#scrollDrag));
@@ -198,10 +222,18 @@ export class FilePane {
                   sc.max > 0 && sc.travel > 0 ? Math.round((thumb / sc.travel) * sc.max) : 0,
                 );
                 host.requestRender();
+              } else {
+                pointerRow = row;
+                pointerCol = col;
+                const next = target();
+                if (next !== hover) {
+                  hover = next;
+                  host.requestRender();
+                }
               }
               return;
             }
-            if (kind === "click" && col === width - 1 && width - offset > 1) {
+            if (kind === "click" && col === offset + contentWidth) {
               if (row < 1) return;
               const sc = this.#scroller;
               if (!sc) return;
@@ -218,7 +250,7 @@ export class FilePane {
               host.requestRender();
               return;
             }
-            if (kind === "click" && row === 0 && col === columns - 2) return this.toggle();
+            if (kind === "click" && row === 0 && col === closeCol) return this.toggle();
             if (kind === "click") view.click?.(row, col - offset);
             else if (kind === "up" || kind === "down") view.navigate(kind);
             host.requestRender();

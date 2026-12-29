@@ -21,6 +21,7 @@ const previewCount = 5;
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 type Saved = Pick<SessionInfo, "id" | "cwd" | "path"> & { title: string; time: number };
+type AgentSession = NonNullable<AgentRef["session"]>;
 interface SidebarModel {
   view(ui: ExtensionUiHost, theme: ExtensionTheme): ExtensionSidebar;
   open(ctx: ExtensionCommandContext): Promise<void>;
@@ -29,7 +30,7 @@ interface SidebarModel {
   reset(): void;
   activity(): void;
   show(id?: string): void;
-  focusPanel(width: number): void;
+  cycle(width: number, reopening: boolean): void;
   interrupt(): void;
   capturing(width: number): boolean;
   navigate(id: string): void;
@@ -53,6 +54,21 @@ type Row = {
   agent?: AgentRef;
   activate?(): void;
 };
+
+function pauseSession(ref: AgentRef) {
+  const { session, status } = ref;
+  if (
+    ref.kind !== "sub" ||
+    ref.runsElsewhere ||
+    typeof session?.setPaused !== "function" ||
+    typeof session.pauseRequested !== "boolean"
+  )
+    return;
+  // A requested pause must stay releasable across a transient idle notification.
+  if (status !== "running" && !(status === "idle" && session.pauseRequested)) return;
+  if (ref.lifecycle?.acceptedAt !== undefined && session.runStartedAt === undefined) return;
+  return session;
+}
 
 // Session titles and directory names are untrusted terminal text. Never fall back to prompt previews.
 function clean(text: string | undefined): string {
@@ -132,6 +148,7 @@ function sidebar(
   ctx: ExtensionContext,
   hasShortcut: boolean,
   focusKey: KeyId | undefined,
+  hide: () => void,
   onResize: (width: number) => void,
 ): SidebarModel {
   const { AgentRegistry, MAIN_AGENT_ID, SessionManager, probeSessionLeases, readSessionHeaderId } =
@@ -147,6 +164,7 @@ function sidebar(
   const expanded = new Set<string>();
   const unread = new Set<string>();
   let saved: Saved[] = [];
+  let showAll = false;
   let projects = new Map<string, Saved[]>();
   let unavailable = new Set<string>();
   let focused: string = MAIN_AGENT_ID;
@@ -160,6 +178,7 @@ function sidebar(
   let revision = 0;
   let painted = false;
   let cursor: string | undefined;
+  let resumeCursor: string | undefined;
   let rowCache: Row[] | undefined;
   const tabs = !!ctx.ui.listUserMessages && !!ctx.ui.navigateUserMessage;
   let tab: "Projects" | "Messages" = "Projects";
@@ -171,6 +190,7 @@ function sidebar(
   let opening = false;
   const closing = new WeakSet<AgentRef>();
   const killed = new WeakSet<AgentRef>();
+  const changingPause = new WeakSet<AgentSession>();
   let hits: (((col: number) => void) | undefined)[] = [];
   type Arm =
     | { kind: "rewind"; sessionId: string; entryId: string; row: number; at: number; timer: Timer }
@@ -316,6 +336,28 @@ function sidebar(
       });
   }
 
+  async function setPaused(ref: AgentRef, session: AgentSession, paused: boolean) {
+    if (changingPause.has(session)) return;
+    // Act on the session and action painted, never a replacement under the same ID.
+    const current = () =>
+      registry.get(ref.id) === ref &&
+      pauseSession(ref) === session &&
+      !closing.has(ref) &&
+      !killed.has(ref);
+    if (!current() || session.pauseRequested === paused) return redraw();
+    changingPause.add(session);
+    repaint();
+    try {
+      await session.setPaused(paused);
+    } catch {
+      if (host && current())
+        ctx.ui.notify(`Couldn't ${paused ? "pause" : "resume"} ${clean(ref.id)}.`, "warning");
+    } finally {
+      changingPause.delete(session);
+      redraw();
+    }
+  }
+
   function moveMessage(id: string) {
     if (syncMessages(page)) {
       repaint();
@@ -449,7 +491,7 @@ function sidebar(
     redraw();
   }
 
-  async function refresh() {
+  async function refresh(forPicker = false) {
     const id = ++refreshId;
     try {
       loadNames();
@@ -458,6 +500,7 @@ function sidebar(
       ctx.ui.notify("Couldn't load sidebar names. Showing the last known titles.", "warning");
     }
     try {
+      if (!showAll && !forPicker) return true;
       const { sessions, complete } = await SessionManager.listAllForPicker();
       const preview = id === refreshId && !saved.length && sessions.length > 0;
       if (preview) history(sessions);
@@ -476,7 +519,7 @@ function sidebar(
     return (
       !command.isIdle() ||
       command.hasPendingMessages() ||
-      registry.list().some((r) => r.kind === "sub" && r.status === "running")
+      registry.list().some((r) => r.kind === "sub" && (r.status === "running" || pauseSession(r)))
     );
   }
 
@@ -497,7 +540,7 @@ function sidebar(
     const warn = (message: string) => command.ui.notify(message, "warning");
     if (busy(command))
       return warn("Finish active work and queued messages before switching sessions.");
-    if (!(await refresh())) return warn("Couldn't refresh the session list.");
+    if (!(await refresh(true))) return warn("Couldn't refresh the session list.");
     const listing = refreshId;
     const choices = saved.filter((s) => !unavailable.has(s.id));
     if (picked) {
@@ -614,7 +657,7 @@ function sidebar(
         label: names.get(nameKey) || (ref ? clean(id) : clean(manager.getSessionName()) || "Current session"),
         status: status === "running" ? "live" : ref?.lifecycle?.acceptedAt ? "done" : ref?.status,
         tail: age(ref?.lastActivity ?? activity, now),
-        agent: ref && ctx.ui.closeAgent ? ref : undefined,
+        agent: ref,
         activate: () => focus(id),
       });
       if (!fold || folded.has(`a:${id}`)) return;
@@ -625,6 +668,7 @@ function sidebar(
     }
     for (const [cwd, entries] of projects) {
       const current = manager.getCwd() === cwd;
+      if (!showAll && !current) continue;
       const fold = `p:${cwd}`;
       rows.push({
         id: fold,
@@ -632,10 +676,11 @@ function sidebar(
         label: project(cwd),
         gap: rows.length > 0,
         fold: true,
-        tail: String(entries.length + Number(current)),
+        tail: showAll ? String(entries.length + Number(current)) : "1",
       });
       if (folded.has(fold)) continue;
       if (current) agent(MAIN_AGENT_ID, 1);
+      if (!showAll) break;
       const count = expanded.has(cwd) ? entries.length : Math.min(entries.length, previewCount);
       for (let i = 0; i < count; i++) {
         const entry = entries[i];
@@ -684,10 +729,6 @@ function sidebar(
 
   function navigate(id: string) {
     if (id === "escape") return blur();
-    if (id === focusKey) {
-      if (!tabs) return blur();
-      return selectTab(tab === "Projects" ? "Messages" : "Projects", true);
-    }
     if (tab === "Messages") return moveMessage(id);
     const rows = tree();
     const index = rows.findIndex((row) => row.id === cursor);
@@ -732,6 +773,10 @@ function sidebar(
     const timer = ctx.setInterval(redraw, 60_000);
     invalidateHits();
     let maxOffset = 0;
+    let hoverRow = -1;
+    let hoverCol = -1;
+    const hovering = (row: number, start: number, end: number) =>
+      row === hoverRow && hoverCol >= start && hoverCol < end;
     let cached: { revision: number; width: number; title?: string; lines: string[] } | undefined;
     return {
       onResize,
@@ -772,8 +817,11 @@ function sidebar(
         const content = width - 1;
         const hint = hasShortcut && content >= (tabs ? 30 : 21) ? "Ctrl+Alt+B " : "";
         if (tabs) {
-          const label = (name: typeof tab) =>
-            name === tab ? theme.bold(theme.fg("accent", name)) : theme.fg("muted", name);
+          const label = (name: typeof tab) => {
+            const start = name === "Projects" ? 1 : 10;
+            if (hovering(0, start, start + name.length)) return theme.inverse(name);
+            return name === tab ? theme.bold(theme.fg("accent", name)) : theme.fg("muted", name);
+          };
           lines.push(
             ` ${label("Projects")} ${label("Messages")}` +
               theme.fg("dim", hint.padStart(content - 18)) +
@@ -804,11 +852,12 @@ function sidebar(
             const title = fit(` ${i + 1}. ${text}`, content - 3);
             const icon = !canRewind
               ? "   "
-              : arm?.kind === "rewind" && arm.entryId === id
+              : (arm?.kind === "rewind" && arm.entryId === id) || hovering(row, content - 3, content)
                 ? theme.inverse(" ↶ ")
                 : theme.fg("muted", " ↶ ");
             lines.push(
-              (messageFocus && i === selected ? theme.inverse(title) : title) + icon + edge,
+              ((messageFocus && i === selected) || hovering(row, 0, content - 3)
+                ? theme.inverse(title) : title) + icon + edge,
             );
             hits[row] = (col) => {
               if (col >= content - 3) {
@@ -863,23 +912,43 @@ function sidebar(
             lines.push(blank);
             if (lines.length > body) break;
           }
-          const reserved = row.agent ? 3 : 0;
+          const canClose = row.agent && ctx.ui.closeAgent;
+          const closeStart = content - (canClose ? 3 : 0);
+          const session = row.agent && pauseSession(row.agent);
+          const started = session?.runStartedAt;
+          const requested = !!session?.pauseRequested;
+          const paused = requested && session?.agent?.isPaused;
           const indent = Math.min(row.depth * 2, content - 14) + 1;
-          // Use the existing three-cell gutter, leaving fold, pause and close in place.
+          const screenRow = lines.length;
+          const pencil = hovering(screenRow, 0, 3)
+            ? theme.inverse(" ✎ ")
+            : theme.fg(row.selected || cursor === row.id ? "accent" : "muted", " ✎ ");
           const prefix = row.nameKey
-            ? theme.fg(row.selected || cursor === row.id ? "accent" : "muted", " ✎ ") +
+            ? pencil +
               (row.branch ? theme.fg("muted", row.branch.slice(3 - indent)) : "")
             : " ".repeat(indent);
           const disclosure = row.fold ? (folded.has(row.id) ? "▸" : "▾") : "";
-          const icon = disclosure + (row.marker ?? "") || " ";
-          const space = content - indent - icon.length - 1 - reserved;
+          const marker = requested ? (paused ? "‖" : "…") : row.marker;
+          const icon = disclosure + (marker ?? "") || " ";
+          const available = closeStart - indent - icon.length - 1;
+          // Keep the button's hit area stable as its action changes. At least six
+          // cells for the name plus a gap, unless even the compact icon is tight.
+          const compact = available < 13;
+          const button = !session
+            ? ""
+            : requested
+              ? compact ? "▶" : "Resume"
+              : compact ? "‖" : " Pause";
+          const space = available - button.length;
+          const status = requested ? (paused ? "paused" : "pausing") : row.status;
           let tail = row.tail ? ` ${row.tail} ` : " ";
+          if (row.agent && space - tail.length < 6) tail = " ";
           if (!row.depth && space >= 18) tail = ` ${row.tail} chat${row.tail === "1" ? "" : "s"} `;
-          if (row.status && space - tail.length - row.status.length >= 9)
-            tail = ` ${row.status}${tail}`;
+          if (status && space - tail.length - status.length >= 9) tail = ` ${status}${tail}`;
+          else if (requested && status && space >= status.length + 8) tail = ` ${status} `;
           const label = (row.depth === 1 ? fitSession : fit)(row.label, space - tail.length);
           const text =
-            cursor === row.id
+            cursor === row.id || hovering(screenRow, row.nameKey ? 3 : 0, closeStart - button.length)
               ? theme.inverse(label)
               : !row.depth
                 ? theme.bold(label)
@@ -888,58 +957,96 @@ function sidebar(
                   : row.saved
                     ? theme.fg("muted", label)
                     : label;
-          const close = row.agent
+          const pause = session
+            ? hovering(screenRow, closeStart - button.length, closeStart)
+              ? theme.inverse(button)
+              : theme.fg(changingPause.has(session) ? "dim" : "accent", button)
+            : "";
+          const close = canClose
             ? arm?.kind === "agent" && arm.ref === row.agent
               ? theme.inverse(" × ")
-              : theme.fg("muted", " × ")
+              : hovering(screenRow, closeStart, content)
+                ? theme.fg("error", theme.bold(" × "))
+                : theme.fg("muted", " × ")
             : "";
           const line =
             prefix +
-            theme.fg(row.tone ?? "muted", icon) +
+            theme.fg(requested ? "accent" : row.tone ?? "muted", icon) +
             " " +
             text +
             theme.fg("dim", tail) +
+            pause +
             close;
-          const screenRow = lines.length;
           hits[screenRow] = (col) => {
             if (col >= content) return;
             if (row.nameKey && col < 3) return void rename(row);
-            if (row.agent && col >= content - 3) closeAgent(row.agent, screenRow);
-            else {
-              interrupt();
-              if (row.fold && (!row.depth || col === indent)) toggleFold(row.id);
-              else row.activate?.();
+            if (row.agent && col >= closeStart) return closeAgent(row.agent, screenRow);
+            interrupt();
+            if (row.agent && session && col >= closeStart - button.length) {
+              if (!requested && session.runStartedAt !== started) return redraw();
+              return void setPaused(row.agent, session, !requested);
             }
+            if (row.fold && (!row.depth || col === indent)) toggleFold(row.id);
+            else row.activate?.();
           };
           lines.push((row.selected ? theme.bg("selectedBg", line) : line) + edge);
         }
         while (lines.length <= body) lines.push(blank);
-        const position = maxOffset ? `${offset + 1}/${rows.length} ` : "";
-        const room = content - position.length;
-        let footer = failure ? " /sidebar refresh" : picked ? " → /sidebar open" : " /sidebar open";
+        const action = !showAll ? "See All Sessions" : content >= 22 ? "Current Session Only" : "Current Only";
         const target = rows.find((r) => r.id === (cursor ?? `a:${focused}`));
-        if (arm?.kind === "agent") footer = "Click × again";
-        else if (target?.nameKey && (cursor || (!failure && !picked))) {
-          const action = cursor ? " R Rename" : " Rename";
-          const hint = cursor ? " · Esc back" : focusKey ? ` · ${focusKey}` : "";
-          footer = action + (action.length + hint.length <= room ? hint : "");
+        const secondary = failure ? "Refresh" : target?.nameKey ? "Rename" : "";
+        const extra = content >= action.length + secondary.length + 4 ? secondary : "";
+        if (arm?.kind === "agent") {
+          lines.push(theme.fg("accent", fit("Click × again", content)) + edge);
+        } else {
+          const left = ` ${action}`;
+          const right = `${extra} `;
+          lines.push(
+            (hovering(height - 1, 0, left.length) ? theme.inverse(left) : theme.fg("accent", left)) +
+              " ".repeat(content - left.length - right.length) +
+              (extra && hovering(height - 1, content - right.length, content)
+                ? theme.inverse(right) : theme.fg("muted", right)) + edge,
+          );
           hits[height - 1] = (col) => {
-            if (col < action.length) void rename(target);
+            if (col >= content) return;
+            if (extra && col >= content - extra.length - 1) {
+              if (failure) void refresh();
+              else if (target) void rename(target);
+              return;
+            }
+            if (col > action.length) return;
+            showAll = !showAll;
+            invalidateHits();
+            picked = undefined;
+            offset = 0;
+            failure = false;
+            folded.delete(`p:${manager.getCwd()}`);
+            if (showAll) void refresh();
+            else {
+              ++refreshId;
+              projects = new Map([[manager.getCwd(), []]]);
+              saved = [];
+              unavailable.clear();
+            }
+            redraw();
           };
-        } else if (cursor) footer = room >= 18 ? " Esc back · ↑↓ ↵" : " Esc back";
-        else if (focusKey && footer.length + focusKey.length + 3 <= room)
-          footer += ` · ${focusKey}`;
-        lines.push(
-          theme.fg(
-            cursor || picked || failure || arm ? "accent" : "dim",
-            fit(footer, room) + position,
-          ) + edge,
-        );
+        }
         cached = { revision, width, title, lines };
         return lines;
       },
       onMouse({ kind, row, col }) {
+        if (kind === "move" || kind === "leave") {
+          const next = kind === "move" && hits[row] ? row : -1;
+          if (next === hoverRow && (next < 0 || hoverCol === col)) return;
+          hoverRow = next;
+          hoverCol = col;
+          return repaint();
+        }
         if (kind !== "click" && kind !== "up" && kind !== "down") return;
+        if (hoverRow !== -1) {
+          hoverRow = -1;
+          repaint();
+        }
         blur();
         if (tab === "Messages" && syncMessages(page)) return repaint();
         if (kind === "click") return (hits[row] ?? interrupt)(col);
@@ -957,7 +1064,7 @@ function sidebar(
   const unsubscribe = registry.onChange(({ type, ref }) => {
     if (ref.kind === "advisor") return;
     if (type === "removed" || type === "registered") unread.delete(ref.id);
-    if (type === "status_changed" && ref.id !== focused && ref.status !== "running")
+    if (type === "status_changed" && ref.id !== focused && ref.status !== "running" && !pauseSession(ref))
       unread.add(ref.id);
     redraw();
   });
@@ -968,8 +1075,21 @@ function sidebar(
     refresh,
     navigate,
     interrupt,
-    focusPanel(width) {
-      if (fits(width)) selectTab(tab, true);
+    cycle(width, reopening) {
+      if (!fits(width)) return;
+      if (reopening || (!cursor && !messageFocus)) {
+        if (reopening && resumeCursor && tree().some(row => row.id === resumeCursor))
+          cursor = resumeCursor;
+        resumeCursor = undefined;
+        selectTab(reopening ? "Projects" : tab, true);
+      } else if (tabs && tab === "Projects") {
+        selectTab("Messages", true);
+      } else {
+        resumeCursor = cursor;
+        blur();
+        selectTab("Projects", false);
+        hide();
+      }
     },
     capturing(width) {
       if (!cursor && !messageFocus) return false;
@@ -980,6 +1100,7 @@ function sidebar(
     },
     reset() {
       epoch++;
+      resumeCursor = undefined;
       invalidateHits();
       messages = undefined;
       blur();
@@ -993,6 +1114,8 @@ function sidebar(
         Date.now();
       unread.clear();
       folded.clear();
+      showAll = false;
+      failure = false;
       offset = 0;
       projects = new Map([[manager.getCwd(), []]]);
       saved = [];
@@ -1003,6 +1126,7 @@ function sidebar(
     },
     show(id: string = MAIN_AGENT_ID) {
       invalidateHits();
+      resumeCursor = undefined;
       focused = id;
       unread.delete(id);
       unfold(id);
@@ -1062,7 +1186,7 @@ export default function extension(pi: ExtensionAPI) {
     const right = preview && focusShortcut(pi, process.env.OMP_PREVIEW_FOCUS_KEY ?? "shift+right");
     const toggleRight =
       preview && focusShortcut(pi, process.env.OMP_PREVIEW_TOGGLE_KEY ?? "ctrl+alt+f");
-    const panel = sidebar(pi, ctx, canToggle, focusKey, (requested) => {
+    const panel = sidebar(pi, ctx, canToggle, focusKey, () => toggle(ctx), (requested) => {
       const next = Math.max(20, Math.min(60, requested));
       if (next === width) return;
       width = next;
@@ -1095,14 +1219,15 @@ export default function extension(pi: ExtensionAPI) {
               return true;
             }
           }
-          if (!panel.capturing(width)) {
-            if (id !== focusKey) return false;
+          if (focusKey && id === focusKey) {
             if (kind === "press") {
-              if (!visible) toggle(ctx);
-              panel.focusPanel(width);
+              const reopening = !visible;
+              if (reopening) toggle(ctx);
+              panel.cycle(width, reopening);
             }
             return true;
           }
+          if (!panel.capturing(width)) return false;
           if (kind === "press" || (kind === "repeat" && (id === "up" || id === "down"))) {
             panel.navigate(id);
             // A held Enter must not also submit a prepared /resume or the user's draft.

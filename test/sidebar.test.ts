@@ -298,14 +298,21 @@ function setup(
     fullscreen: () => fullscreen,
     close: () => right?.onMouse?.({ row: 0, col: rightWidth - 2, kind: "click" }),
     emit: (name: string, event = {}) => listeners.get(name)!(event, ctx),
-    change: (index: number) => change!({ type: "status_changed", ref: agents[index] }),
+    change: (index: number, type = "status_changed") => change!({ type, ref: agents[index] }),
     command: (args: string) => handler(args, ctx),
+    async showAll() {
+      const footer = panel!.render(width, 14)[13];
+      expect(footer).toContain("See All Sessions");
+      panel!.onMouse!({ row: 13, col: 5, kind: "click" });
+      await Promise.resolve();
+      await Promise.resolve();
+    },
     key: (kind: string) => keyHandler?.({ id: "ctrl+alt+b", kind }),
     press: (id: string, kind = "press") => keyHandler?.({ id, kind }),
     paste: () => pasteHandler?.(),
     resize: (columns: number) => panel!.onResize!(columns),
     lines: (height = 14) => panel?.render(width, height) ?? [],
-    mouse: (row: number, col = 10, kind: "click" | "up" | "down" = "click") =>
+    mouse: (row: number, col = 10, kind: "click" | "up" | "down" | "move" | "leave" = "click") =>
       panel!.onMouse!({ row, col, kind }),
     resources: () => [!!keyHandler, !!change, timers],
   };
@@ -346,6 +353,14 @@ test("cycles tabs on distinct focus presses, keeps tree state, and protects draf
     expect(t.actions).toEqual([["s1", "id10", "jump"]]);
     t.options.agents[0].status = "aborted";
     t.change(0);
+    t.press("shift+left");
+    expect(t.lines()).toEqual([]);
+    t.press("shift+left", "repeat");
+    t.press("shift+left", "release");
+    expect(t.lines()).toEqual([]);
+    expect(t.paste()).toBe(false);
+    expect(t.press("x")).toBe(false);
+    expect(t.right()).toContain("README.md");
     t.press("shift+left");
     expect(t.lines().join("\n")).toContain("▸● \x1b[7mWriter");
     t.press("shift+left");
@@ -694,6 +709,198 @@ test("sibling tasks show unique registry IDs and safe activity, not the shared r
   expect(t.focused).toEqual(["LoginTests", "Expiry"]);
 });
 
+function controllable() {
+  return {
+    pauseRequested: false,
+    agent: { isPaused: false },
+    requests: [] as boolean[],
+    async setPaused(paused: boolean) {
+      this.requests.push(paused);
+      this.pauseRequested = paused;
+    },
+  };
+}
+
+test("Pause is local, cancels an armed close and keeps Resume across idle until released", async () => {
+  const t = setup(false, undefined, branch(2));
+  const writer = controllable();
+  const reader = controllable();
+  const closed: string[] = [];
+  Object.assign(t.options.agents[0], { status: "running", session: writer });
+  Object.assign(t.options.agents[1], { session: reader });
+  t.options.closeAgent = async (id) => {
+    closed.push(id);
+    return true;
+  };
+  t.emit("session_start");
+  try {
+    t.resize(60);
+    const row = () => Bun.stripANSI(t.lines()[3]);
+    expect(row()).toEndWith("Pause × │");
+    t.mouse(3, row().indexOf("×"));
+    expect(t.armed()).toBe(true);
+    t.mouse(3, row().indexOf("Pause"));
+    expect(t.armed()).toBe(false);
+    await Promise.resolve();
+    expect(writer.requests).toEqual([true]);
+    expect(reader.requests).toEqual([]);
+    expect(t.lines()[4]).toEndWith("Pause × │");
+    expect(row()).toMatch(/▾… Writer +pausing .*Resume × │$/);
+
+    writer.agent.isPaused = true;
+    t.change(0, "metadata_changed");
+    expect(row()).toMatch(/▾‖ Writer +paused .*Resume × │$/);
+    t.options.agents[0].status = "idle";
+    t.change(0);
+    expect(row()).toMatch(/▾‖ Writer +paused .*Resume × │$/);
+    t.mouse(3, row().indexOf("Resume") + 5);
+    await Promise.resolve();
+    expect(writer.requests).toEqual([true, false]);
+    expect(row()).not.toMatch(/Pause|Resume|●/);
+    expect(t.focused).toEqual([]);
+    expect(closed).toEqual([]);
+
+    t.options.agents[0].status = "running";
+    t.change(0);
+    t.mouse(3, row().indexOf("▾"));
+    expect(t.lines().join("\n")).not.toContain("Reader");
+    t.mouse(3, row().indexOf("Writer"));
+    expect(t.focused).toEqual(["Writer"]);
+    t.mouse(3, row().indexOf("×"));
+    t.mouse(3, row().indexOf("×"));
+    expect(closed).toEqual(["Writer"]);
+    expect(writer.requests).toEqual([true, false]);
+  } finally {
+    t.emit("session_shutdown");
+  }
+});
+
+test("nested pause and resume targets fit at every width and never overlap the close target", async () => {
+  const t = setup();
+  const session = controllable();
+  const agents = t.options.agents;
+  Object.assign(agents[1], { session, lastActivity: 0 });
+  agents.push({ ...agents[0], parentId: "Reader", id: "Nested" });
+  t.options.closeAgent = async () => true;
+  t.emit("session_start");
+  try {
+    for (let width = 20; width <= 60; width++) {
+      t.resize(width);
+      for (const requested of [false, true]) {
+        const line = t.lines()[4];
+        expect(Bun.stringWidth(line)).toBe(width);
+        expect(line).toMatch(requested ? /(?:Resume|▶) × │$/ : /(?:Pause|‖) × │$/);
+        expect(line).toContain("Read");
+        t.mouse(4, width - 5);
+        await Promise.resolve();
+        expect(session.pauseRequested).toBe(!requested);
+        expect(t.armed()).toBe(false);
+      }
+    }
+    expect(t.focused).toEqual([]);
+  } finally {
+    t.emit("session_shutdown");
+  }
+});
+
+test("only live controllable children offer Pause, independent of close support or global pause", () => {
+  const t = setup();
+  const agents = t.options.agents;
+  const session = controllable();
+  session.agent.isPaused = true;
+  Object.assign(agents[0], { session: controllable() });
+  Object.assign(agents[1], { session });
+  for (const status of ["parked", "aborted", "failed"]) {
+    const detached = { ...controllable(), pauseRequested: true };
+    agents.push(Object.assign({ ...agents[0], id: status, status }, { session: detached }));
+  }
+  agents.push(
+    Object.assign({ ...agents[1], id: "Done" }, { lifecycle: { acceptedAt: 1 } }),
+    Object.assign({ ...agents[1], id: "Elsewhere" }, { runsElsewhere: true }),
+    Object.assign({ ...agents[1], id: "Legacy" }, { session: { pauseRequested: true } }),
+    Object.assign({ ...agents[1], id: "Detached" }, { session: null }),
+  );
+  t.options.idle = false;
+  t.emit("session_start");
+  try {
+    const lines = t.lines(20);
+    expect(lines.filter((line) => /Pause|Resume/.test(line))).toEqual([lines[4]]);
+    expect(lines[4]).toEndWith("Pause│");
+    t.mouse(4, lines[4].indexOf("Pause"));
+    expect(session.requests).toEqual([true]);
+  } finally {
+    t.emit("session_shutdown");
+  }
+});
+
+test("stale pause clicks cannot affect a replacement ref, reattached session or newer state", () => {
+  const t = setup();
+  const agents = t.options.agents;
+  const original = controllable();
+  const replacement = controllable();
+  Object.assign(agents[1], { session: original });
+  t.emit("session_start");
+  try {
+    const col = t.lines()[4].indexOf("Pause");
+    agents[1] = { ...agents[1] };
+    t.mouse(4, col);
+    t.lines();
+    Object.assign(agents[1], { session: replacement });
+    t.mouse(4, col);
+    t.lines();
+    Object.assign(replacement, { runStartedAt: 1 });
+    t.mouse(4, col);
+    t.lines();
+    replacement.pauseRequested = true;
+    t.mouse(4, col);
+    expect(t.lines()[4]).toContain("Resume");
+    agents[1].status = "parked";
+    t.mouse(4, col);
+    expect(t.lines()[4]).not.toContain("Resume");
+    expect(original.requests).toEqual([]);
+    expect(replacement.requests).toEqual([]);
+    expect(t.focused).toEqual([]);
+  } finally {
+    t.emit("session_shutdown");
+  }
+});
+
+test("rapid clicks serialize per child and failed writes allow retry without changing focus", async () => {
+  const t = setup();
+  const writer = controllable();
+  const reader = controllable();
+  const pending = Promise.withResolvers<void>();
+  const apply = reader.setPaused;
+  reader.setPaused = (paused) => {
+    reader.requests.push(paused);
+    return pending.promise;
+  };
+  Object.assign(t.options.agents[0], { status: "running", session: writer });
+  Object.assign(t.options.agents[1], { session: reader });
+  t.emit("session_start");
+  try {
+    const col = t.lines()[4].indexOf("Pause");
+    t.mouse(4, col);
+    t.mouse(4, col);
+    t.mouse(3, col);
+    expect(reader.requests).toEqual([true]);
+    expect(writer.requests).toEqual([true]);
+    pending.reject(new Error("private failure"));
+    await Promise.resolve();
+    expect(t.notices).toEqual(["Couldn't pause Reader."]);
+    expect(t.lines()[4]).toContain("Pause");
+    reader.setPaused = apply;
+    t.mouse(4, col);
+    await Promise.resolve();
+    t.mouse(4, col); // Same painted Pause, not a Resume.
+    expect(reader.requests).toEqual([true, true]);
+    expect(t.lines()[4]).toContain("Resume");
+    expect(t.focused).toEqual([]);
+  } finally {
+    t.emit("session_shutdown");
+  }
+});
+
 test("subagent rows have a close x that needs two clicks and removes only that agent", async () => {
   const t = setup();
   const closed: string[] = [];
@@ -863,7 +1070,7 @@ test("icon gaps survive narrow emoji bases, missing spaces, joined sequences and
   t.options.sessions[2].title = "\u{1f469}\u200d\u{1f4bb}   MODEL: Code";
   for (const entry of t.options.sessions) entry.modified = new Date();
   t.emit("session_start");
-  await t.command("refresh");
+  await t.showAll();
   const { TERM_PROGRAM, LC_TERMINAL } = process.env;
   try {
     delete process.env.LC_TERMINAL;
@@ -897,7 +1104,7 @@ test("project and saved-chat gaps have no hit targets and focus skips them when 
   t.options.agents[1].status = "idle";
   t.options.sessions.push(session("s4", "/three", "Last chat"));
   t.emit("session_start");
-  await t.command("refresh");
+  await t.showAll();
   const rows = t.lines(10);
   expect(rows[1]).toContain("2 chats");
   for (const index of [5, 7]) {
@@ -922,7 +1129,7 @@ test("a saved click prepares native resume, never overwriting drafts or auto-sub
   const id = "01a28d39-3124-7132-a4c0-49ff5de12b6d";
   t.options.sessions[1].id = id;
   t.emit("session_start");
-  await t.command("refresh");
+  await t.showAll();
   t.lines();
   t.options.draft = "unfinished";
   t.mouse(4);
@@ -940,7 +1147,7 @@ test("wheel changes hit mapping; a cross-project selection uses native resume, n
   await t.command("refresh");
   const id = "01a28d39-3124-7132-a4c0-49ff5de12b6d";
   t.options.sessions[2].id = id;
-  await t.command("refresh");
+  await t.showAll();
   t.lines(5);
   t.mouse(1, 1, "down");
   expect(t.lines(5)[2]).toContain("two");
@@ -963,7 +1170,7 @@ test("a clicked session that becomes busy cannot silently turn into a different 
   const t = setup();
   t.options.agents.length = 0;
   t.emit("session_start");
-  await t.command("refresh");
+  await t.showAll();
   expect(t.lines()[4]).toContain("Other");
   t.mouse(4);
   t.options.held.push("s2");
@@ -1037,7 +1244,7 @@ test("sidebar names survive restart and title updates, scoped to a session witho
     expect(u.lines()[4]).toContain("Review notes");
     u.options.current = u.options.sessions[1];
     u.emit("session_switch");
-    await u.command("refresh");
+    await u.showAll();
     expect(u.lines()[4]).toContain("Reader");
     expect(u.lines().join("\n")).toContain("Main work");
     u.options.input = async () => "Archived";
@@ -1053,7 +1260,7 @@ test("sidebar names survive restart and title updates, scoped to a session witho
     await u.command("refresh");
     expect(u.lines()[2]).toContain("Archived");
     u.options.input = async () => "";
-    u.mouse(13, 3);
+    u.mouse(13, u.lines()[13].indexOf("Rename"));
     await Promise.resolve();
     expect(u.lines()[2]).toContain("Active");
     u.emit("session_shutdown");
@@ -1069,7 +1276,7 @@ test("pencil renames the clicked row without selecting it or touching the draft"
   t.options.draft = "in progress";
   t.emit("session_start");
   try {
-    await t.command("refresh");
+    await t.showAll();
     expect(t.lines()[1]).not.toContain("✎");
     for (const [row, name] of [[2, "Main"], [4, "Child"], [6, "Saved"]] as const) {
       const col = Bun.stripANSI(t.lines()[row]).indexOf("✎");
@@ -1238,7 +1445,7 @@ test("saved rows keep identity through refresh and Enter only prepares native re
   const id = "01a28d39-3124-7132-a4c0-49ff5de12b6d";
   t.options.sessions[1].id = id;
   t.emit("session_start");
-  await t.command("refresh");
+  await t.showAll();
   t.lines();
   t.press("shift+left");
   t.press("down");
@@ -1265,7 +1472,7 @@ test("expanding older sessions moves to the first new row; mouse scrolling relea
   t.options.agents.length = 0;
   for (let i = 2; i <= 7; i++) t.options.sessions.push(session(`old${i}`, "/one", `Older ${i}`));
   t.emit("session_start");
-  await t.command("refresh");
+  await t.showAll();
   t.lines(5);
   t.press("shift+left");
   for (let i = 0; i < 6; i++) t.press("down");
@@ -1337,11 +1544,53 @@ test("custom focus chords, conflicts and disabling focus leave other composer co
   }
 });
 
+test("hover highlights the pointed action without moving focus, opening history or jumping", () => {
+  const t = setup(false, undefined, branch(2));
+  t.emit("session_start");
+  const normal = t.lines();
+  for (const [row, col, label] of [[0, 11, "Messages"], [3, 1, " ✎ "], [3, 10, "Writer"], [13, 5, " See All Sessions"]] as const) {
+    t.mouse(row, col, "move");
+    expect(t.lines()[row]).toContain("\x1b[7m" + label);
+    t.mouse(-1, -1, "leave");
+    expect(t.lines()).toEqual(normal);
+  }
+  t.mouse(0, 11);
+  t.lines();
+  t.mouse(1, 10, "move");
+  expect(t.lines()[1]).toContain("\x1b[7m 1.");
+  expect(t.actions).toEqual([]);
+  expect(t.focused).toEqual([]);
+  expect(t.press("x")).toBe(false);
+  t.emit("session_shutdown");
+});
+
+test("history stays private until requested and can be hidden without switching sessions", async () => {
+  const t = setup();
+  let scans = 0;
+  const list = t.options.list;
+  t.options.list = () => { scans++; return list(); };
+  t.emit("session_start");
+  await t.command("refresh");
+  expect(scans).toBe(0);
+  expect(t.lines().join("\n")).toContain("Reader");
+  expect(t.lines().join("\n")).not.toMatch(/Other|two/);
+  await t.showAll();
+  expect(scans).toBe(1);
+  expect(t.lines().join("\n")).toContain("Other");
+  expect(t.lines()[13]).toContain("Current Session Only");
+  t.mouse(13, 6);
+  expect(t.lines().join("\n")).not.toMatch(/Other|two/);
+  expect(t.lines()[13]).toContain("See All Sessions");
+  expect(t.switched).toEqual([]);
+  t.emit("session_shutdown");
+});
+
 test("a slow old picker cannot replace the new session after a switch", async () => {
   const t = setup();
   const old = Promise.withResolvers<typeof t.options.sessions>();
   t.options.list = async () => ({ sessions: [], complete: old.promise });
   t.emit("session_start");
+  await t.showAll();
   t.options.current = t.options.sessions[2];
   t.options.list = async () => ({ sessions: [], complete: Promise.resolve(t.options.sessions) });
   t.emit("session_switch");
